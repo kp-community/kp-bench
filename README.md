@@ -168,6 +168,11 @@ config, log and saves. Everything is put back afterwards and checked by SHA-256.
 * An install whose own config selects an OpenGL driver other than `opengl32` is timed with that driver, but its pictures are
   taken with `opengl32.dll`.
 * The picture comparison is plain Python: above about 1024x768 it is slow.
+* Antivirus programs may warn about or remove the capture libraries. `kpshot_opengl32.dll` stands in for the system's
+  `opengl32.dll` and `kpshot.dll` for `ref_gl.dll`, which is how DLL hijacking works too, and the release files are not signed.
+  They only pass calls on and copy pictures; their source is in `wrap/`, so you can read it and build them yourself with
+  `wrap\build.cmd`. If a scanner deletes one, restore it from the zip and allow the kp-bench folder in the scanner, or build your
+  own. Only download kp-bench from this project's Releases page.
 
 ## Tests and licence
 
