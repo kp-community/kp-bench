@@ -1,0 +1,3 @@
+LIBRARY kpshot
+EXPORTS
+	GetRefAPI

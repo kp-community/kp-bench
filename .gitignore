@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.dll
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+out/
+dist/
+kpbench-out/

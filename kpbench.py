@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""kp-bench: compare two Kingpin: Life of Crime installs by playing a demo (frame rate and screenshots).
+
+  kpbench.py run    --a DIR_A --b DIR_B --demo NAME.dm2 [--frames 100,200 | --every N] [--runs N] [--set CVAR VALUE ...]
+  kpbench.py report OUTDIR
+  kpbench.py diff   DIR_A DIR_B [--out DIR] [--tolerance N]
+  kpbench.py restore --game DIR
+
+Standard library only (Python 3.10+). Windows.
+"""
+import argparse
+import glob
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from kpb import __version__, compare, imageio, report, session  # noqa: E402
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="kpbench", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version="kp-bench " + __version__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run", help="play a demo on two installs and collect frame rates and screenshots")
+    r.add_argument("--a", required=True, help="install folder A (kingpin.exe, ref_gl.dll, main/)")
+    r.add_argument("--b", required=True, help="install folder B (may be the same folder as A)")
+    r.add_argument("--demo", required=True, help="demo file name in main/demos, e.g. demo1.dm2")
+    g = r.add_mutually_exclusive_group()
+    g.add_argument("--frames", help="world frames to capture, comma-separated, counted from 1 (e.g. 50,100,150)")
+    g.add_argument("--every", type=int, help="capture every Nth frame (a first run without capture counts the frames)")
+    r.add_argument("--runs", type=int, default=3, help="runs per side (default 3; the noise floor needs at least 2)")
+    r.add_argument("--set", nargs=2, action="append", metavar=("CVAR", "VALUE"), help="pass +set CVAR VALUE to the game (repeatable)")
+    r.add_argument("--config", help="a test settings file (lines `set NAME VALUE`), applied identically to both sides on top of each "
+                                     "install's own config, before the renderer starts; --set values are applied after it")
+    r.add_argument("--out", default="kpbench-out", help="result folder (default ./kpbench-out)")
+    r.add_argument("--timeout", type=float, default=300, help="seconds allowed per run (default 300)")
+    r.add_argument("--capture", choices=session.MODES, default="gl",
+                   help="gl: OpenGL proxy via gl_driver, installs stay untouched (default); ref: replace the renderer with a "
+                        "wrapper (exact frame counting, for installs without patches that check ref_gl.dll); window: experimental screen grabs")
+    r.add_argument("--capture-a", choices=session.MODES, help="capture mode for side A only")
+    r.add_argument("--capture-b", choices=session.MODES, help="capture mode for side B only")
+    r.add_argument("--count", choices=("depth", "world", "swap"), default="depth",
+                   help="gl mode: count frames that enable the depth test (default), frames that call glFrustum, or every buffer swap")
+    r.add_argument("--wrap-gl", help="path of kpshot_opengl32.dll (default wrap/kpshot_opengl32.dll)")
+    r.add_argument("--wrap-ref", help="path of kpshot.dll (default wrap/kpshot.dll)")
+    r.add_argument("--window-interval", type=float, default=1.0, help="window mode: seconds between grabs")
+    r.add_argument("--no-report", action="store_true", help="do not write report.html / report.json afterwards")
+
+    p = sub.add_parser("report", help="write report.html and report.json for a result folder")
+    p.add_argument("out")
+    p.add_argument("--k", type=float, default=compare.K_DEFAULT, help="noise margin (default %g)" % compare.K_DEFAULT)
+    p.add_argument("--mad-floor", type=float, default=compare.MAD_FLOOR_DEFAULT)
+    p.add_argument("--changed-floor", type=float, default=compare.CHANGED_FLOOR_DEFAULT)
+    p.add_argument("--align-gross", type=float, default=report.ALIGN_GROSS_DEFAULT)
+
+    d = sub.add_parser("diff", help="compare two folders of kpshot_N.tga screenshots")
+    d.add_argument("a")
+    d.add_argument("b")
+    d.add_argument("--out", help="write diff_N.png here")
+    d.add_argument("--tolerance", type=int, default=0, help="channel difference counted as equal (default 0)")
+
+    s = sub.add_parser("restore", help="restore an install from the manifest an interrupted run left behind")
+    s.add_argument("--game", required=True, nargs="+", metavar="DIR", help="install folder(s)")
+    s.add_argument("--accept", action="store_true", help="drop the manifest even if some files differ from before the session "
+                                                         "(you changed them yourself)")
+
+    a = ap.parse_args(argv)
+    if a.cmd == "run":
+        if os.path.exists(os.path.join(a.out, "meta.json")):
+            raise SystemExit("%s already holds a result: choose another --out" % os.path.abspath(a.out))
+        rc = session.run_session(a)
+        if not a.no_report and os.path.exists(os.path.join(a.out, "meta.json")):
+            res = report.write_reports(os.path.abspath(a.out))
+            print("\n".join(res["headline"]))
+            print("report: " + os.path.join(os.path.abspath(a.out), "report.html"))
+        return rc
+    if a.cmd == "report":
+        res = report.write_reports(os.path.abspath(a.out), k=a.k, mad_floor=a.mad_floor, changed_floor=a.changed_floor,
+                                   align_gross=a.align_gross)
+        print("\n".join(res["headline"]))
+        print("report: " + os.path.join(os.path.abspath(a.out), "report.html"))
+        return 0
+    if a.cmd == "diff":
+        return cmd_diff(a)
+    if a.cmd == "restore":
+        from kpb import procs
+        from kpb.install import InstallError, restore_from_state
+        try:
+            with procs.Lock():
+                rc = 0
+                for g in a.game:
+                    try:
+                        pr = restore_from_state(os.path.abspath(g), later=True, accept=a.accept)
+                        print(g + (": restored" if not pr else ": restored with problems:\n  " + "\n  ".join(pr)))
+                        rc |= bool(pr)
+                    except InstallError as e:
+                        print("error: %s" % e, file=sys.stderr)
+                        rc = 1
+                return rc
+        except procs.BusyError as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 1
+
+
+def cmd_diff(a):
+    frames = {}
+    for pth in glob.glob(os.path.join(a.a, "kpshot_*.tga")):
+        n = int(re.search(r"kpshot_(\d+)\.tga$", pth).group(1))
+        q = os.path.join(a.b, os.path.basename(pth))
+        if os.path.exists(q):
+            frames[n] = (pth, q)
+    if not frames:
+        print("no kpshot_N.tga frames in common", file=sys.stderr)
+        return 2
+    if a.out:
+        os.makedirs(a.out, exist_ok=True)
+    bad = 0
+    for n in sorted(frames):
+        ia, ib = imageio.read_tga(frames[n][0]), imageio.read_tga(frames[n][1])
+        m = compare.pair_metrics(ia, ib, a.tolerance)
+        if m is None:
+            print("frame %d: sizes differ (%dx%d vs %dx%d)" % (n, ia.w, ia.h, ib.w, ib.h))
+            bad += 1
+            continue
+        print("frame %d: %d of %d pixels differ (%.3f%%), max %d, mean %.4f" % (
+            n, m["changed"], m["pixels"], 100 * m["changed_frac"], m["max"], m["mad"]))
+        if m["changed"]:
+            bad += 1
+        if a.out:
+            imageio.write_png(os.path.join(a.out, "diff_%d.png" % n), compare.diff_image(ia, ib))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
