@@ -29,7 +29,7 @@ profiles:
     resolution: 1600x1200
     against: retail
     ref_set: {gl_mode: 6}
-    new_set: {gl_mode: 6, vid_size: 1600x1200, vid_borderless: 0, hudsize: -1, vid_gamma: 0.6, r_directional_lighting: 1, r_gunflashlight: 0, r_lightkeephue: 0, r_glowpulse: 0, r_alphalightmaps: 0, r_picblend: 0, con_scale: 1, menusize: 1}   # the original HUD, brightness and model lighting (as retail.cfg)
+    new_set: {gl_mode: 6, vid_size: 1600x1200, vid_fullscreen: 0, hudsize: -1, vid_gamma: 0.6, r_directional_lighting: 1, r_gunflashlight: 0, r_lightkeephue: 0, r_glowpulse: 0, r_alphalightmaps: 0, r_picblend: 0, con_scale: 1, menusize: 1}   # the original HUD, brightness and model lighting (as retail.cfg)
   4k:                        # the p12 patch renders this; retail can't
     resolution: 3840x2160
     against: patch
