@@ -105,7 +105,7 @@ set gl_mode 4
 
 Anything else comes from each install's own configuration, so check **Effective settings** in the report: it lists the settings
 that differ between A and B, and flags the ones you asked for that a side does not know or did not take. It shows what the game
-reports; the graphics driver can still override it. An install's `autoexec.cfg` wins over your settings.
+reports; the graphics driver can still override it. Your settings win over the install's own `config.cfg` and `autoexec.cfg`: only start-up settings (`vid_*`, `gl_mode`, `gl_driver`, `gl_multisample`, `gl_swapinterval`) go on the game's command line; the others are set from a small config just before the demo loads, which also keeps the command line under the engine's limit.
 
 ## Suites: is a new build faithful to the original?
 

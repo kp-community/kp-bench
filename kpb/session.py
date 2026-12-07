@@ -42,10 +42,21 @@ RUN_CFG = "kpbench_run.cfg"      # the run's fixed console commands, placed in m
 BASE_CFG = "kpbench_base.cfg"    # the same without the swap interval toggles, for the baseline runs (the install's own settings)
 
 
-def run_cfg_text(swap):
+STARTUP = ("gl_mode", "gl_driver", "gl_multisample", "gl_swapinterval", "r_mode")   # and vid_*: needed when the window opens
+
+
+def is_startup(name):
+    """Settings the game must have on its command line (the video mode and window); the others are set in the run's
+    config, just before the demo loads, which keeps the command line short and wins over the install's own configs."""
+    return name.lower().startswith("vid_") or name.lower() in STARTUP
+
+
+def run_cfg_text(swap, sets=()):
     """swap: the gl_swapinterval value asked for, or None. It is changed twice after start-up, or the renderer may not
-    apply it; the cvarlist between the markers records the effective settings."""
-    lines = ["set timedemo 1"]                       # here, not on the command line: it only has to be set before +map
+    apply it; the cvarlist between the markers records the effective settings. sets: (name, value) of the settings that
+    are not start-up settings."""
+    lines = ['set %s "%s"' % (n, v) for n, v in sets]
+    lines += ["set timedemo 1"]                      # here, not on the command line: it only has to be set before +map
     if swap is not None:
         lines += ["gl_swapinterval %s" % ("1" if swap == "0" else "0"), "gl_swapinterval %s" % swap]
     lines += ["echo " + cvars.BEGIN, "cvarlist", "echo " + cvars.END]
@@ -125,7 +136,12 @@ def run_session(a):
         settings.append(("gl_swapinterval", "0"))     # vertical sync off, or every setup measures the monitor
     extra = []
     for name, value in settings:
-        extra += ["+set", name, value]
+        if is_startup(name):
+            extra += ["+set", name, value]
+    cfg_sets = [(n, v) for n, v in settings if not is_startup(n)]
+    for n, v in cfg_sets:
+        if '"' in v or ";" in v or "\n" in v:
+            raise SystemExit("setting %s: a value with quotes, ';' or a line break cannot be passed" % n)
 
     meta = {"tool": "kp-bench", "version": __version__, "demo": demo, "runs_per_side": a.runs, "frames": frames,
             "every": a.every, "config_file": os.path.basename(a.config) if a.config else None,
@@ -158,7 +174,7 @@ def run_session(a):
                 meta["sides"][k] = {"path": os.path.basename(s["path"]), "mode": s["mode"] if capturing else "none",
                                     "hashes": inst.hashes()}
                 swap = [v for n, v in settings if n == "gl_swapinterval"]
-                for name, text in ((RUN_CFG, run_cfg_text(swap[-1] if swap else None)), (BASE_CFG, run_cfg_text(None))):
+                for name, text in ((RUN_CFG, run_cfg_text(swap[-1] if swap else None, cfg_sets)), (BASE_CFG, run_cfg_text(None))):
                     if "main/" + name not in inst.created:
                         tmp = os.path.join(out, name)
                         with open(tmp, "w", encoding="ascii", newline="") as f:
@@ -261,7 +277,7 @@ def one_run(side, label, idx, kind, demo, extra, frames, a, out, wrappers):
         grabber = WindowGrabber(shotdir, set(frames), a.window_interval)
     if mode != "ref":
         inst.set_renderer(None)
-    args += ["+exec", RUN_CFG if extra else BASE_CFG, "+map", demo]   # swap interval toggles and the cvarlist markers
+    args += ["+exec", BASE_CFG if kind == "baseline" else RUN_CFG, "+map", demo]   # settings, swap toggles, cvarlist markers
     check_argv(args)
     log_path = os.path.join(inst.root, "main", "qconsole.log")
     try:
