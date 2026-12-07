@@ -44,7 +44,7 @@ BASE_CFG = "kpbench_base.cfg"    # the same without the swap interval toggles, f
 
 
 STARTUP = ("gl_mode", "gl_driver", "gl_multisample", "gl_swapinterval", "r_mode",   # and vid_*: needed when the window opens
-           "logfile", "con_loglevel", "log_level", "log_file")                        # logging: start-up lines are logged before any config runs
+           "logfile", "developer", "con_loglevel", "log_level", "log_file")           # logging: start-up lines are logged before any config runs
 
 
 def is_startup(name):
