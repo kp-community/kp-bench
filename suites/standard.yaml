@@ -34,7 +34,7 @@ profiles:
     resolution: 3840x2160
     against: patch
     ref_set: {vid_size: 3840x2160, vid_fullscreen: 1}   # the patch's custom size; full screen, as a 4K window does not fit a 4K screen
-    new_set: {vid_size: 3840x2160, vid_fullscreen: 1, vid_borderless: 0}
+    new_set: {vid_size: 3840x2160, vid_fullscreen: 1, vid_borderless: 0, hudsize: 5}   # p12 bakes with its default hudsize 5
 
 # Start points: moves from the map's spawn point, done before the recording starts. Angles from the survey of
 # 2026-12-06 (retail, viewpos at the spawn point). Distances are not measured yet: check the first recordings.
