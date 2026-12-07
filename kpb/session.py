@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 import sys
 import time
 
@@ -42,7 +43,8 @@ RUN_CFG = "kpbench_run.cfg"      # the run's fixed console commands, placed in m
 BASE_CFG = "kpbench_base.cfg"    # the same without the swap interval toggles, for the baseline runs (the install's own settings)
 
 
-STARTUP = ("gl_mode", "gl_driver", "gl_multisample", "gl_swapinterval", "r_mode")   # and vid_*: needed when the window opens
+STARTUP = ("gl_mode", "gl_driver", "gl_multisample", "gl_swapinterval", "r_mode",   # and vid_*: needed when the window opens
+           "logfile", "con_loglevel", "log_level", "log_file")                        # logging: start-up lines are logged before any config runs
 
 
 def is_startup(name):
@@ -229,6 +231,37 @@ def run_session(a):
     return 0 if any(r["ok"] and r["kind"] in ("capture", "clean") for r in meta["runs"]) else 1
 
 
+def save_console_log(out, label, idx, kind, text):
+    """Keeps the run's console log as logs/<side>_<n>_<kind>.log, without the cvarlist block (that holds private
+    settings such as passwords; meta.json keeps the filtered settings)."""
+    if not text:
+        return
+    lines, skip = [], False
+    for line in text.splitlines():
+        if cvars.BEGIN in line:
+            skip = True
+        if not skip:
+            lines.append(line)
+        if cvars.END in line:
+            skip = False
+            lines.append("(cvarlist removed: see meta.json)")
+    os.makedirs(os.path.join(out, "logs"), exist_ok=True)
+    with open(os.path.join(out, "logs", "%s_%d_%s.log" % (label, idx, kind)), "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def save_other_logs(root, out, label, idx, kind, started):
+    """Copies the other .log files the game wrote in main/ during the run (an engine's own log file, set with its
+    settings) as logs/<side>_<n>_<kind>.<name>; the install's restore removes the originals afterwards."""
+    main = os.path.join(root, "main")
+    for name in sorted(os.listdir(main)):
+        p = os.path.join(main, name)
+        if (name.lower().endswith(".log") and name.lower() != "qconsole.log" and os.path.isfile(p)
+                and os.path.getmtime(p) >= started):
+            os.makedirs(os.path.join(out, "logs"), exist_ok=True)
+            shutil.copyfile(p, os.path.join(out, "logs", "%s_%d_%s.%s" % (label, idx, kind, name)))
+
+
 def save_meta(out, meta):
     tmp = os.path.join(out, "meta.json.tmp")
     with open(tmp, "w") as f:
@@ -280,6 +313,7 @@ def one_run(side, label, idx, kind, demo, extra, frames, a, out, wrappers):
     args += ["+exec", BASE_CFG if kind == "baseline" else RUN_CFG, "+map", demo]   # settings, swap toggles, cvarlist markers
     check_argv(args)
     log_path = os.path.join(inst.root, "main", "qconsole.log")
+    started = time.time() - 2           # files the game writes from now on (2 s for coarse file times)
     try:
         result, err, text = procs.play_demo(inst.root, args, env, a.timeout, log_path,
                                             grabber.start if grabber else None)
@@ -288,6 +322,8 @@ def one_run(side, label, idx, kind, demo, extra, frames, a, out, wrappers):
             grabber.stop()
         inst.set_renderer(None)
     cv = cvars.without_private(cvars.parse_cvarlist(text))
+    save_console_log(out, label, idx, kind, text)
+    save_other_logs(inst.root, out, label, idx, kind, started)
     shots = len([n for n in os.listdir(shotdir) if n.endswith(".tga")]) if shotdir else 0
     rec = {"side": label, "index": idx, "kind": kind, "mode": mode, "ok": bool(result), "error": err,
            "shots": shots, "shot_dir": os.path.relpath(shotdir, out) if shotdir else None,
