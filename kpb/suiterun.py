@@ -65,10 +65,18 @@ def frames_for(sc):
     return None, max(1, int(round(sh["every"] * suite.DEMO_RATE)))
 
 
-def selected(st, only):
+def selected(st, only, profile=None):
+    """The scenarios named in `only` (ids and group names, comma-separated), in suite order; all without it. A group
+    gives its list for `profile` (all its lists without a profile)."""
     if not only:
         return st["scenarios"]
-    want = set(only.split(","))
+    want = set()
+    for x in only.split(","):
+        if x in st["groups"]:
+            g = st["groups"][x]
+            want |= set(g.get(profile, [])) if profile else {i for v in g.values() for i in v}
+        else:
+            want.add(x)
     unknown = want - {s["id"] for s in st["scenarios"]}
     if unknown:
         raise suite.SuiteError("unknown scenario(s): %s" % ", ".join(sorted(unknown)))
@@ -195,12 +203,13 @@ class DemoPlacer:
 
 # ---------------------------------------------------------------- one capture session
 
-def capture(game, demo, sc, settings, out, runs, capture_mode="gl", timeout=300):
+def capture(game, demo, sc, settings, out, runs, capture_mode="gl", timeout=300, one_side=False):
     frames, every = frames_for(sc)
     a = argparse.Namespace(a=game, b=game, demo=demo, frames=",".join(map(str, frames)) if frames else None,
                            every=every, runs=runs, set=[list(x) for x in settings], config=None, out=out,
                            timeout=timeout, capture=capture_mode, capture_a=None, capture_b=None, count="depth",
-                           wrap_gl=None, wrap_ref=None, window_interval=1.0, no_report=True, pictures_only=True)
+                           wrap_gl=None, wrap_ref=None, window_interval=1.0, no_report=True, pictures_only=True,
+                           one_side=one_side)
     rc = session.run_session(a)
     return rc, load_json(os.path.join(out, "meta.json"), {})
 
@@ -280,9 +289,17 @@ def check_capture(meta, out, profile):
 
 # ---------------------------------------------------------------- run (check a new build)
 
-def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl", jobs=None):
+def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl", jobs=None, quick=False):
     """Capture every scenario back to back; the comparisons run meanwhile in worker processes (`jobs` of them, default:
-    the CPU count less two), one job per frame. The summary is saved whenever a scenario's last frame comes back."""
+    the CPU count less two), one job per frame. The summary is saved whenever a scenario's last frame comes back.
+    quick: the suite's `quick` group (its profiles, each with its scenarios), one game run per scenario (the
+    reference's own repeat runs give the noise floor)."""
+    if quick:
+        if "quick" not in st["groups"]:
+            raise suite.SuiteError("the suite has no `quick` group")
+        only = only or "quick"
+        profiles = profiles or ",".join(st["groups"]["quick"])
+        runs = 1
     game = os.path.abspath(game)
     out = os.path.abspath(out)
     if os.path.exists(os.path.join(out, "summary.json")):
@@ -293,7 +310,7 @@ def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl
             raise suite.SuiteError("no profile %r" % name)
     summary = {"suite": st["suite"], "suite_version": st["version"], "tool_version": __version__,
                "install": install_hashes(game), "install_path": game, "date": time.strftime("%Y-%m-%d %H:%M:%S"),
-               "profiles": {}}
+               "quick": bool(quick), "profiles": {}}
     jobs = jobs or max(1, (os.cpu_count() or 2) - 2)
     placer = DemoPlacer(st, store, game)
     pending = []                          # (label, row, [future per frame])
@@ -309,7 +326,7 @@ def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl
                 prof = {"against": p["against"], "reference_install": bake_rec.get("install"), "settings": settings,
                         "scenarios": {}}
                 summary["profiles"][name] = prof
-                for sc in selected(st, only):
+                for sc in selected(st, only, name):
                     ref_sc = bake_rec["scenarios"].get(sc["id"])
                     row = {"demo": sc["demo"], "frames": []}
                     prof["scenarios"][sc["id"]] = row
@@ -322,7 +339,7 @@ def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl
                         continue
                     sout = os.path.join(out, name, sc["id"])
                     log("== %s vs %s: %s" % (name, p["against"], sc["id"]))
-                    rc, meta = capture(game, sc["demo"], sc, settings, sout, runs, capture_mode)
+                    rc, meta = capture(game, sc["demo"], sc, settings, sout, runs, capture_mode, one_side=quick)
                     if rc:
                         row["error"] = "capture failed (exit %d)" % rc
                     ref_dir = os.path.join(base, sc["id"])

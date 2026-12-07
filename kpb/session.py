@@ -65,10 +65,13 @@ def log(msg):
     print(msg, flush=True)
 
 
-def plan_runs(n, capturing, pictures_only=False):
+def plan_runs(n, capturing, pictures_only=False, one_side=False):
     """Warm-up runs (not counted: the first runs are slow), then A, B, B, A, A, B... so that neither side always goes first.
     The timing runs first, then the picture runs, which are held at a fixed frame rate. pictures_only (the suite's
-    bake and run): the picture runs alone, no warm-up and no timing."""
+    bake and run): the picture runs alone, no warm-up and no timing. one_side (the suite's quick check, where the
+    reference already gives the noise floor): side A's picture runs only."""
+    if pictures_only and one_side:
+        return [("A", i, "capture") for i in range(1, n + 1)]
     if pictures_only:
         return [(side, i, "capture") for i in range(1, n + 1) for side in ("AB" if i % 2 else "BA")]
     runs = [(side, i, "warmup") for i in (1, 2) for side in "AB"]
@@ -175,7 +178,7 @@ def run_session(a):
                         meta["baseline"][k] = rec.pop("cvars", {})
                     log("%s baseline run (the install's own settings): %s" % (k, "ok" if rec["ok"] else "FAILED: " + rec["error"]))
                 save_meta(out, meta)
-            plan = plan_runs(a.runs, capturing, pictures_only)
+            plan = plan_runs(a.runs, capturing, pictures_only, bool(getattr(a, "one_side", False)))
             for num, (side, idx, kind) in enumerate(plan, 1):
                 rec = one_run(sides[side], side, idx, kind, demo, extra, frames, a, out, wrappers)
                 meta["runs"].append(rec)

@@ -114,11 +114,11 @@ def check(doc, path="suite"):
     for k in ("suite", "version", "profiles", "scenarios"):
         if k not in doc:
             raise SuiteError("%s: missing %r" % (path, k))
-    unknown = set(doc) - {"suite", "version", "classic_look", "profiles", "starts", "weapon_setup", "scenarios"}
+    unknown = set(doc) - {"suite", "version", "classic_look", "profiles", "starts", "weapon_setup", "scenarios", "groups"}
     if unknown:
         raise SuiteError("%s: unknown keys %s" % (path, sorted(unknown)))
     out = {"suite": str(doc["suite"]), "version": doc["version"], "classic_look": {}, "profiles": {}, "starts": {},
-           "setup": [], "scenarios": []}
+           "setup": [], "scenarios": [], "groups": {}}
     for k, v in (doc.get("classic_look") or {}).items():
         out["classic_look"][str(k)] = str(v)
     for name, p in doc["profiles"].items():
@@ -174,6 +174,17 @@ def check(doc, path="suite"):
         out["scenarios"].append({"id": sid, "demo": "kpb_%s.dm2" % sid, "generated": True, "start": str(sc["start"]),
                                  "map": out["starts"][sc["start"]]["map"], "steps": steps, "shots": shots,
                                  "length": length})
+    for name, g in (doc.get("groups") or {}).items():
+        where = "group %s" % name
+        if not re.match(r"^[a-z0-9_]+$", str(name)) or str(name) in seen:
+            raise SuiteError("%s: a name of a-z, 0-9 and _ that is not also a scenario id" % where)
+        if not isinstance(g, dict) or not g or not all(isinstance(v, list) and v for v in g.values()):
+            raise SuiteError("%s: needs a list of scenario ids per profile" % where)
+        bad = [str(p) for p in g if str(p) not in out["profiles"]]
+        bad += [str(x) for v in g.values() for x in v if str(x) not in seen]
+        if bad:
+            raise SuiteError("%s: unknown %s" % (where, ", ".join(bad)))
+        out["groups"][str(name)] = {str(p): [str(x) for x in v] for p, v in g.items()}
     return out
 
 

@@ -298,6 +298,10 @@ class Plan(unittest.TestCase):
         self.assertEqual("".join(r[0] for r in runs[4:8]), "ABBA")
         self.assertEqual([r[2] for r in runs[4:]], ["clean"] * 4 + ["capture"] * 4)
 
+    def test_one_side(self):
+        self.assertEqual(session.plan_runs(1, True, True, True), [("A", 1, "capture")])
+        self.assertEqual(len(session.plan_runs(1, True, True)), 2)
+
 
 class GlDriver(unittest.TestCase):
     def test_own_gl_driver(self):
@@ -461,7 +465,8 @@ class SuiteRun(unittest.TestCase):
            "starts:\n  s: {map: sr1, moves: []}\n"
            "scenarios:\n"
            "  - {id: a, start: s, do: [hold 1], shots: [0.5, 1]}\n"
-           "  - {id: b, start: s, do: [hold 1], shots: [1]}\n")
+           "  - {id: b, start: s, do: [hold 1], shots: [1]}\n"
+           "groups:\n  quick: {small: [b]}\n")
 
     def setUp(self):
         from kpb import suite, suiterun, yamlmini
@@ -486,6 +491,7 @@ class SuiteRun(unittest.TestCase):
         suiterun.save_json(os.path.join(ddir, "demos.json"), index)
         self.shift = {}                 # scenario id -> pixel shift of the fake capture
         self.calls = []
+        self.one_side = []
         self.orig_capture = suiterun.capture
         suiterun.capture = self.fake_capture
 
@@ -493,13 +499,14 @@ class SuiteRun(unittest.TestCase):
         self.run_mod.capture = self.orig_capture
         self.tmp.cleanup()
 
-    def fake_capture(self, game, demo, sc, settings, out, runs, capture_mode="gl", timeout=300):
+    def fake_capture(self, game, demo, sc, settings, out, runs, capture_mode="gl", timeout=300, one_side=False):
         self.calls.append((sc["id"], list(settings)))
+        self.one_side.append(one_side)
         self.assertTrue(os.path.isfile(os.path.join(game, "main", "demos", demo)), "demo placed in the install")
         frames, _ = self.run_mod.frames_for(sc)
         meta = {"frames": frames, "runs": []}
         for i in range(runs):
-            for side in "AB":
+            for side in ("A" if one_side else "AB"):
                 d = os.path.join(out, "shots", "%s_%d" % (side, i + 1))
                 os.makedirs(d, exist_ok=True)
                 for f in frames:
@@ -534,6 +541,29 @@ class SuiteRun(unittest.TestCase):
         self.assertIn("look at: b", "\n".join(sr.headline(summary)))
         with self.assertRaises(self.suite.SuiteError):
             sr.run(self.st, self.game, self.store, out)        # --out already used
+
+    def test_quick(self):
+        sr = self.run_mod
+        self.assertEqual(sr.bake(self.st, self.game, self.store, "retail", "small"), [])
+        self.calls.clear()
+        self.one_side.clear()
+        self.shift["b"] = 5
+        summary = sr.run(self.st, self.game, self.store, os.path.join(self.tmp.name, "q"), quick=True)
+        self.assertEqual([c[0] for c in self.calls], ["b"], "only the quick group")
+        self.assertEqual(self.one_side, [True], "one game run per scenario")
+        rec = summary["profiles"]["small"]["scenarios"]["b"]
+        self.assertEqual((rec["verdict"], rec["frames"][0]["n_b"]), ("DIFFERENT", 1))
+        self.assertTrue(summary["quick"])
+        self.assertEqual([s["id"] for s in sr.selected(self.st, "quick,a")], ["a", "b"], "groups and ids mix")
+        self.assertEqual(sr.selected(self.st, "quick", "other"), [], "a profile the group does not list")
+
+    def test_bad_groups(self):
+        y = __import__("kpb.yamlmini", fromlist=["x"])
+        base = self.DOC.split("groups:")[0]
+        for g in ("groups:\n  quick: {small: [nope]}\n", "groups:\n  a: {small: [b]}\n",
+                  "groups:\n  quick: {huge: [b]}\n", "groups:\n  quick: [b]\n", "groups:\n  quick: {small: []}\n"):
+            with self.assertRaises(self.suite.SuiteError, msg=g):
+                self.suite.check(y.loads(base + g))
 
     def test_wrong_size_and_changed_demo(self):
         sr = self.run_mod

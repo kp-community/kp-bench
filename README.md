@@ -122,7 +122,7 @@ python kpbench.py suite bake   suites\standard.yaml --game C:\Games\KingpinRetai
 python kpbench.py suite run    suites\standard.yaml --game C:\Games\KingpinNew --store C:\kpb-store --out C:\kpb-results\today
 ```
 
-`record` and `bake` are done once; `run` is the everyday check. The store holds the demos and the reference pictures, each
+`record` and `bake` are done once. `run --quick` is the check after every change: the suite's `quick` group (a few scenes per profile that cover the most code, about 30 seconds), with one game run per scene, because the reference's own repeat runs already give the noise floor. The whole `run` is for before a release. The store holds the demos and the reference pictures, each
 pinned by its SHA-256, so a reference cannot silently be compared with a different demo. `run` writes `summary.html` with every
 scene's verdict per frame (the same verdicts as above) and the difference pictures. It captures the scenes back to back and
 compares the pictures in the background meanwhile, in worker processes (`--jobs N`, default: the number of processors less
