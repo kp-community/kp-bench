@@ -557,6 +557,35 @@ class SuiteRun(unittest.TestCase):
         self.assertEqual([s["id"] for s in sr.selected(self.st, "quick,a")], ["a", "b"], "groups and ids mix")
         self.assertEqual(sr.selected(self.st, "quick", "other"), [], "a profile the group does not list")
 
+    def test_accept_known_differences(self):
+        sr = self.run_mod
+        self.assertEqual(sr.bake(self.st, self.game, self.store, "retail", "small"), [])
+        self.shift["a"] = 5                                    # the build differs on purpose in scenario a
+        with self.assertRaises(self.suite.SuiteError):
+            sr.accept(self.st, self.game, self.store, "small", "a", " ")       # a reason is required
+        done = sr.accept(self.st, self.game, self.store, "small", "a,b", "view kick kept as the original game")
+        self.assertEqual(done, {"a": [6, 11]}, "only frames that differ are approved; b matches and is not")
+        summary = sr.run(self.st, self.game, self.store, os.path.join(self.tmp.name, "k1"))
+        rows = summary["profiles"]["small"]["scenarios"]
+        self.assertEqual(rows["a"]["verdict"], "KNOWN")
+        self.assertEqual(rows["a"]["frames"][0]["known"], "view kick kept as the original game")
+        self.assertTrue(os.path.isfile(rows["a"]["frames"][0]["approved_diff"]), "the approved difference is kept")
+        self.assertEqual(rows["b"]["verdict"], "SAME")
+        self.assertNotIn("look at", "\n".join(sr.headline(summary)))
+        sr.accept(self.st, self.game, self.store, "small", "a", "second reason", frames=["11"])
+        rows = sr.load_json(os.path.join(sr.accepted_dir(self.store, self.st, "small"), "accepted.json"))["scenarios"]
+        self.assertEqual(rows["a"]["frames"], {"6": "view kick kept as the original game", "11": "second reason"},
+                         "--frames adds to the approval")
+        self.shift["a"] = 9                                    # the approved picture changed: report it
+        summary = sr.run(self.st, self.game, self.store, os.path.join(self.tmp.name, "k2"))
+        rec = summary["profiles"]["small"]["scenarios"]["a"]
+        self.assertEqual(rec["verdict"], "DIFFERENT")
+        self.assertEqual(rec["frames"][0]["changed_from"], "the approved picture")
+        self.shift["a"] = 0                                    # back like the reference: approving again clears it
+        self.assertEqual(sr.accept(self.st, self.game, self.store, "small", "a", "x"), {})
+        summary = sr.run(self.st, self.game, self.store, os.path.join(self.tmp.name, "k3"))
+        self.assertEqual(summary["profiles"]["small"]["scenarios"]["a"]["verdict"], "SAME")
+
     def test_bad_groups(self):
         y = __import__("kpb.yamlmini", fromlist=["x"])
         base = self.DOC.split("groups:")[0]

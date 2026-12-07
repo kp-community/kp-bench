@@ -5,7 +5,11 @@ Store layout (--store DIR, one folder per suite):
   <store>/<suite>/demos/demos.json               their hashes and where they were recorded
   <store>/<suite>/refs/<ref>/<profile>/<id>/     one capture session per scenario (meta.json, shots/A_n, B_n)
   <store>/<suite>/refs/<ref>/<profile>/bake.json what produced the pictures (install hashes, settings, demo hashes)
+  <store>/<suite>/accepted/<profile>/<id>/      approved differences: the build's own pictures of frames that differ from
+                                                 the reference on purpose (meta.json, shots/, approved/diff_N.png against
+                                                 the reference); accepted.json lists the frames and the reason
 A check writes <out>/<profile>/<id>/ (the new build's capture session), diff pictures and summary.json / summary.html.
+An accepted frame is compared with the approved picture instead of the reference: KNOWN while it is unchanged.
 
 The references hold pictures of the game: keep the store out of any repository.
 """
@@ -323,6 +327,8 @@ def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl
                 if not bake_rec:
                     raise suite.SuiteError("profile %s: no baked reference %r (run `suite bake` first)" % (name, p["against"]))
                 settings = suite.capture_settings(st, name, True)
+                acc_base = accepted_dir(store, st, name)
+                acc_rec = load_json(os.path.join(acc_base, "accepted.json"), {"scenarios": {}})
                 prof = {"against": p["against"], "reference_install": bake_rec.get("install"), "settings": settings,
                         "scenarios": {}}
                 summary["profiles"][name] = prof
@@ -345,7 +351,20 @@ def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl
                     ref_dir = os.path.join(base, sc["id"])
                     ref_meta = load_json(os.path.join(ref_dir, "meta.json"), {})
                     diff_dir = os.path.join(out, name, sc["id"], "diff")
-                    futs = [pool.submit(compare_one, ref_dir, ref_meta, sout, meta, f, diff_dir) for f in ref_sc["frames"]]
+                    acc = acc_rec["scenarios"].get(sc["id"])
+                    if acc and acc.get("demo_sha256") != demo_hash:
+                        row["note"] = "approved differences ignored: they were made with another version of the demo"
+                        acc = None
+                    acc_dir = os.path.join(acc_base, sc["id"])
+                    acc_meta = load_json(os.path.join(acc_dir, "meta.json"), {}) if acc else {}
+                    futs = []
+                    for f in ref_sc["frames"]:
+                        known = acc["frames"].get(str(f)) if acc else None
+                        if known:
+                            futs.append(pool.submit(compare_one, acc_dir, acc_meta, sout, meta, f, diff_dir, known,
+                                                    os.path.join(acc_dir, "approved", "diff_%d.png" % f)))
+                        else:
+                            futs.append(pool.submit(compare_one, ref_dir, ref_meta, sout, meta, f, diff_dir))
                     pending.append(("%s %s" % (name, sc["id"]), row, futs))
                     pending = collect(pending, summary, out, wait=False)
         finally:
@@ -373,7 +392,80 @@ def collect(pending, summary, out, wait):
     return left
 
 
-ORDER = ["DIFFERENT", "MISSING", "UNALIGNED", "UNCLEAR", "TINY", "SAME"]
+def accepted_dir(store, st, profile):
+    return os.path.join(suite_dir(store, st), "accepted", profile)
+
+
+def accept(st, game, store, profile, only, reason, frames=None, capture_mode="gl"):
+    """Approve the differences of `game` from the profile's reference: capture the scenarios (two pictures per frame),
+    compare them with the reference and keep the frames that differ (or the given frames) as approved pictures, with
+    the reason. Without `frames` a scenario's earlier approval is replaced; with `frames` those frames are added to it
+    (each frame keeps its own reason). Returns {id: [frames]}."""
+    if profile not in st["profiles"]:
+        raise suite.SuiteError("no profile %r" % profile)
+    if not only:
+        raise suite.SuiteError("name the scenarios to accept (--only)")
+    if not reason or not reason.strip():
+        raise suite.SuiteError("give the reason for the difference (--reason)")
+    p = st["profiles"][profile]
+    game = os.path.abspath(game)
+    base = os.path.join(suite_dir(store, st), "refs", p["against"], profile)
+    bake_rec = load_json(os.path.join(base, "bake.json"))
+    if not bake_rec:
+        raise suite.SuiteError("profile %s: no baked reference %r" % (profile, p["against"]))
+    acc_base = accepted_dir(store, st, profile)
+    acc_path = os.path.join(acc_base, "accepted.json")
+    acc_rec = load_json(acc_path, {"suite": st["suite"], "profile": profile, "scenarios": {}})
+    settings = suite.capture_settings(st, profile, True)
+    placer = DemoPlacer(st, store, game)
+    done = {}
+    try:
+        for sc in selected(st, only, profile):
+            ref_sc = bake_rec["scenarios"].get(sc["id"])
+            if not ref_sc or not ref_sc.get("ok"):
+                raise suite.SuiteError("%s: no usable reference" % sc["id"])
+            demo_hash = placer.place(sc["demo"])
+            if demo_hash != ref_sc["demo_sha256"]:
+                raise suite.SuiteError("%s: the reference was baked from another version of %s" % (sc["id"], sc["demo"]))
+            out = os.path.join(acc_base, sc["id"])
+            tmp = out + ".new"
+            if os.path.exists(tmp):
+                shutil.rmtree(tmp)
+            log("== accept %s %s" % (profile, sc["id"]))
+            rc, meta = capture(game, sc["demo"], sc, settings, tmp, 1, capture_mode)
+            if rc:
+                raise suite.SuiteError("%s: capture failed (exit %d)" % (sc["id"], rc))
+            ref_dir = os.path.join(base, sc["id"])
+            ref_meta = load_json(os.path.join(ref_dir, "meta.json"), {})
+            want = {int(x) for x in frames} if frames else None
+            keep = []
+            for f in ref_sc["frames"]:
+                rec = compare_one(ref_dir, ref_meta, tmp, meta, f, os.path.join(tmp, "approved"))
+                if (want is not None and f in want) or (want is None and rec["verdict"] == "DIFFERENT"):
+                    keep.append(f)
+            if os.path.exists(out):
+                shutil.rmtree(out)
+            if not keep:
+                shutil.rmtree(tmp)
+                acc_rec["scenarios"].pop(sc["id"], None)
+                log("   %s: no frame differs from the reference; nothing approved" % sc["id"])
+                continue
+            os.replace(tmp, out)
+            old = acc_rec["scenarios"].get(sc["id"], {})
+            fr = dict(old.get("frames", {})) if want is not None and old.get("demo_sha256") == demo_hash else {}
+            fr.update({str(f): reason.strip() for f in keep})
+            acc_rec["scenarios"][sc["id"]] = {"demo_sha256": demo_hash, "frames": fr,
+                                              "install": install_hashes(game), "date": time.strftime("%Y-%m-%d %H:%M:%S")}
+            done[sc["id"]] = keep
+            log("   %s: approved frames %s" % (sc["id"], ", ".join(map(str, keep))))
+            save_json(acc_path, acc_rec)
+    finally:
+        placer.remove()
+    save_json(acc_path, acc_rec)
+    return done
+
+
+ORDER = ["DIFFERENT", "MISSING", "UNALIGNED", "UNCLEAR", "KNOWN", "TINY", "SAME"]
 
 
 def worst(verdicts):
@@ -382,13 +474,23 @@ def worst(verdicts):
     return min(verdicts, key=lambda v: ORDER.index(v) if v in ORDER else 0)
 
 
-def compare_one(ref_dir, ref_meta, new_dir, new_meta, f, diff_dir):
-    """One frame's comparison record (runs in a worker process during `suite run`)."""
+def compare_one(ref_dir, ref_meta, new_dir, new_meta, f, diff_dir, known=None, approved_diff=None):
+    """One frame's comparison record (runs in a worker process during `suite run`). known: the reason of an approved
+    difference; ref_dir is then the approved pictures, and an unchanged frame is KNOWN."""
     ref_imgs = shot_images(ref_dir, ref_meta, f)
     new_imgs = shot_images(new_dir, new_meta, f)
     rec = compare.compare_frame(ref_imgs, new_imgs)
     rec["frame"] = f
     rec["time"] = round((f - 1) / suite.DEMO_RATE, 3)
+    if known:
+        rec["known"] = known
+        if approved_diff and os.path.isfile(approved_diff):
+            rec["approved_diff"] = approved_diff
+        if rec["verdict"] in ("SAME", "TINY"):
+            rec["verdict"] = "KNOWN"
+            return rec
+        if rec["verdict"] == "DIFFERENT":
+            rec["changed_from"] = "the approved picture"
     if rec["verdict"] in ("DIFFERENT", "TINY") and ref_imgs and new_imgs and "note" not in rec:
         os.makedirs(diff_dir, exist_ok=True)
         p = os.path.join(diff_dir, "diff_%d.png" % f)
@@ -419,6 +521,7 @@ def write_html(out, summary):
              "<style>body{font:14px system-ui,sans-serif;margin:16px;background:#fff;color:#111}"
              "table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:3px 6px;text-align:left}"
              ".DIFFERENT,.ERROR,.MISSING{background:#fdd}.UNCLEAR,.UNALIGNED{background:#ffd}.SAME,.TINY{background:#dfd}"
+             ".KNOWN{background:#def}"
              "img{max-width:480px}</style>",
              "<h1>kp-bench suite %s</h1><p>%s, %s</p>" % (e(summary["suite"]), e(summary["install_path"]), e(summary["date"])),
              "<pre>%s</pre>" % e("\n".join(headline(summary)))]
@@ -427,9 +530,10 @@ def write_html(out, summary):
             e(name), e(prof["against"])))
         for sid, row in prof["scenarios"].items():
             v = "ERROR" if row.get("error") and not row.get("frames") else row.get("verdict", "MISSING")
-            cells = " ".join("<span class='%s'>%.2fs %s</span>%s" % (
-                e(f["verdict"]), f["time"], e(f["verdict"]),
-                " <a href='%s'>diff</a>" % e(f["diff"].replace(os.sep, "/")) if f.get("diff") else "")
+            cells = " ".join("<span class='%s'%s>%.2fs %s</span>%s%s" % (
+                e(f["verdict"]), " title='%s'" % e(f["known"]) if f.get("known") else "", f["time"], e(f["verdict"]),
+                " <a href='%s'>diff</a>" % e(f["diff"].replace(os.sep, "/")) if f.get("diff") else "",
+                " <a href='file:///%s'>approved</a>" % e(f["approved_diff"].replace(os.sep, "/")) if f.get("approved_diff") else "")
                 for f in row.get("frames", []))
             parts.append("<tr><td>%s</td><td class='%s'>%s%s</td><td>%s</td></tr>" % (
                 e(sid), e(v), e(v), "<br>" + e(row["error"]) if row.get("error") else "", cells))

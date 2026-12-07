@@ -9,6 +9,7 @@
   kpbench.py suite  record SUITE.yaml --game RETAIL --store DIR
   kpbench.py suite  bake SUITE.yaml --game DIR --store DIR --ref NAME --profile P
   kpbench.py suite  run SUITE.yaml --game NEW --store DIR --out DIR [--quick]
+  kpbench.py suite  accept SUITE.yaml --game NEW --store DIR --profile P --only IDS --reason TEXT [--frames N,N]
 
 Standard library only (Python 3.10+). Windows. If numpy is installed the picture comparison uses it (much faster, same numbers).
 """
@@ -94,6 +95,16 @@ def main(argv=None):
     ub.add_argument("--runs", type=int, default=2, help="sessions per scenario; each gives two pictures per frame (default 2)")
     ub.add_argument("--force", action="store_true", help="bake again over existing pictures")
     ub.add_argument("--capture", choices=session.MODES, default="gl")
+    ua = usub.add_parser("accept", help="approve a build's differences from a reference: its own pictures of those frames "
+                                        "become what later runs check (KNOWN while unchanged)")
+    ua.add_argument("file")
+    ua.add_argument("--game", required=True, help="the install whose pictures are approved")
+    ua.add_argument("--store", required=True)
+    ua.add_argument("--profile", required=True)
+    ua.add_argument("--only", required=True, help="comma-separated scenario ids or group names")
+    ua.add_argument("--reason", required=True, help="why these frames differ (shown in every report)")
+    ua.add_argument("--frames", help="comma-separated frame numbers to approve (default: the frames that differ)")
+    ua.add_argument("--capture", choices=session.MODES, default="gl")
     uu = usub.add_parser("run", help="capture a new build and compare it with the baked references")
     uu.add_argument("file")
     uu.add_argument("--game", required=True, help="the install to check")
@@ -164,7 +175,7 @@ def cmd_suite(a):
             if todo:
                 print("starts without moves (the map's spawn point is used): " + ", ".join(todo))
             return 0
-        if a.suite_cmd in ("record", "bake", "run"):
+        if a.suite_cmd in ("record", "bake", "run", "accept"):
             return cmd_suite_game(a, st)
         text = suite.record_script(st, a.id)
     except suite.SuiteError as e:
@@ -186,6 +197,11 @@ def cmd_suite_game(a, st):
             failed = suiterun.record(st, a.game, a.store, a.only)
         elif a.suite_cmd == "bake":
             failed = suiterun.bake(st, a.game, a.store, a.ref, a.profile, a.only, a.runs, a.force, a.capture)
+        elif a.suite_cmd == "accept":
+            done = suiterun.accept(st, a.game, a.store, a.profile, a.only, a.reason,
+                                   a.frames.split(",") if a.frames else None, a.capture)
+            print("approved: " + ("; ".join("%s %s" % (k, ",".join(map(str, v))) for k, v in done.items()) or "nothing"))
+            return 0
         else:
             summary = suiterun.run(st, a.game, a.store, a.out, a.profiles, a.only, a.runs, a.capture, a.jobs, a.quick)
             for line in suiterun.headline(summary):
