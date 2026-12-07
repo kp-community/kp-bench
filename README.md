@@ -130,6 +130,12 @@ two). The new build is captured with the settings in the suite's `classic_look` 
 reference is something to look at; settings an install does not know are ignored. `suite check FILE` lists a suite's scenes;
 `--only id,id` limits any of these commands to some scenes, and `run --profiles name` to some profiles.
 
+**Approved differences.** When a build differs from a reference on purpose, `suite accept SUITE.yaml --game DIR --store DIR
+--profile P --only ids --reason "why"` captures the build, keeps its own pictures of the frames that differ (or of `--frames
+N,N`) and records the reason. Later runs compare those frames with the approved pictures instead of the reference: KNOWN while
+nothing changed (the report shows the reason and links the approved difference), DIFFERENT when the picture changed again.
+Frames that match the reference stay checked against it. Accepting a scenario again without `--frames` replaces its approval.
+
 The store contains pictures and demos of the game: keep it to yourself and out of any repository.
 
 ## Commands
