@@ -1,0 +1,93 @@
+# kp-bench standard suite: is a new build faithful to the original?
+#
+# The demos are recorded once on the retail install (so the game logic in them is the original's) and copied to every
+# install; each is pinned by its hash. Reference pictures are baked once from the retail and patch installs; a new
+# build is then captured and compared against them.
+#
+# Times are seconds of demo time from the start of the recording. Steps:
+#   hold S          wait S seconds (the recording runs at a fixed 10 ms per frame, so this is exact)
+#   turn D in S     turn D degrees at a steady rate over S seconds (positive = right; the yaw goes down)
+#   forward S / back S / up S / down S / left S / right S    move for S seconds
+#   tap B           press and release button B (attack, use ...) for one 50 ms moment
+#   anything else   a console command, passed as it is (give, use, +attack, -attack, spawn, notarget, noclip ...)
+suite: standard
+version: 1
+
+# The new build is always captured in the classic look: a difference from a reference is a bug, not a feature.
+classic_look:
+  r_post: 0
+  r_pbr: 0
+  r_hires: 0
+  gl_tex_clarity: 0
+  gl_multisample: 0
+  gl_anisotropy: 0
+  r_worldshader: 0
+  hudsize: 1               # HUD at the original size (0 = scaled to the screen height)
+
+profiles:
+  retail:                    # the highest mode retail can do
+    resolution: 1600x1200
+    against: retail
+    ref_set: {gl_mode: 6}
+    new_set: {gl_mode: 6, vid_size: 1600x1200, vid_borderless: 0}
+  4k:                        # the p12 patch renders this; retail can't
+    resolution: 3840x2160
+    against: patch
+    ref_set: {vid_size: 3840x2160, vid_fullscreen: 1}   # the patch's custom size; full screen, as a 4K window does not fit a 4K screen
+    new_set: {vid_size: 3840x2160, vid_fullscreen: 1, vid_borderless: 0}
+
+# Start points: moves from the map's spawn point, done before the recording starts. Angles from the survey of
+# 2026-12-06 (retail, viewpos at the spawn point). Distances are not measured yet: check the first recordings.
+starts:
+  sy1_wall:      {map: sy1, moves: [turn 90 in 1, hold 0.5]}                  # spawn yaw 90 -> 0: flat brick wall
+  sy1_corridor:  {map: sy1, moves: [turn 180 in 2, hold 0.5]}                # spawn yaw 90 -> -90: down the long corridor (flame needs room)
+  sy1_wall_near: {map: sy1, moves: [turn 90 in 1, forward 2, hold 0.5]}       # walk into the same wall, for the melee weapons
+  steel1_fire:   {map: steel1, moves: [turn 90 in 1, hold 0.5]}              # spawn yaw 90 -> 0: burning barrel in a brick corner
+  steel1_wall:   {map: steel1, moves: [turn 165 in 2, hold 0.5]}             # yaw -75: plain lit wall, for muzzle-flash light
+  sr1_spawn:     {map: sr1, moves: [tap attack, hold 1, tap attack, hold 1, tap attack, hold 1, tap attack, hold 1, tap attack, hold 1, tap attack, hold 1, tap attack, hold 1, tap attack, hold 3]}   # skip the intro cutscene (any button, after 5 s)
+  bar_sr_spawn:  {map: bar_sr, moves: []}
+  pv_h_spawn:    {map: pv_h, moves: []}
+  sy1_spawn:     {map: sy1, moves: []}
+  steel1_spawn:  {map: steel1, moves: []}
+  ty1_spawn:     {map: ty1, moves: []}
+  rc1_window:    {map: rc1, moves: [turn 195 in 2, hold 0.5]}                # spawn yaw 45 -> -150: the barred window
+
+# Steps every scenario starts with (before the recording): every weapon and full ammo, no NPC attacks.
+weapon_setup: [notarget, give all]
+
+scenarios:
+  # Weapons at the sy1 wall: draw (0-3 s), fire (3-6 s), aftermath (6-8 s).
+  - {id: w_pipe,         start: sy1_wall_near, do: [use Pipe, hold 3, +attack, hold 3, -attack, hold 2], shots: [3.2, 3.6, 4.5, 6.5, 7.8]}
+  - {id: w_crowbar,      start: sy1_wall_near, do: [use Crowbar, hold 3, +attack, hold 3, -attack, hold 2], shots: [3.2, 3.6, 4.5, 6.5, 7.8]}
+  - {id: w_pistol,       start: sy1_wall, do: [use Pistol, hold 3, +attack, hold 3, -attack, hold 2], shots: [3.1, 3.5, 4.5, 6.5, 7.8]}
+  - {id: w_spistol,      start: sy1_wall, do: [use SPistol, hold 3, +attack, hold 3, -attack, hold 2], shots: [3.1, 3.5, 4.5, 6.5, 7.8]}
+  - {id: w_shotgun,      start: sy1_wall, do: [use Shotgun, hold 3, +attack, hold 3, -attack, hold 2], shots: [3.1, 3.5, 4.5, 6.5, 7.8]}
+  - {id: w_tommygun,     start: sy1_wall, do: [use Tommygun, hold 3, +attack, hold 3, -attack, hold 2], shots: [3.1, 3.5, 4.5, 6.5, 7.8]}
+  - {id: w_hmg,          start: sy1_wall, do: [use Heavy machinegun, hold 3, +attack, hold 3, -attack, hold 2], shots: [3.1, 3.5, 4.5, 6.5, 7.8]}
+  - {id: w_grenade,      start: sy1_wall, do: [use Grenade Launcher, hold 3, +attack, hold 0.2, -attack, hold 4], shots: [3.1, 3.6, 4.5, 5.5, 7.0]}
+  - {id: w_bazooka,      start: sy1_wall, do: [use Bazooka, hold 3, +attack, hold 0.2, -attack, hold 4], shots: [3.1, 3.3, 3.8, 5.0, 7.0]}
+  # The flame itself does not show in our scripted recordings (the cause is not known yet; poison.dm2 does show it):
+  # this scenario covers the gun and its pilot light, g_poison covers the flame.
+  - {id: w_flamethrower, start: sy1_corridor, do: [use FlameThrower, hold 3, +attack, hold 3, -attack, hold 2], shots: [3.2, 4.0, 5.5, 6.5, 7.8]}
+
+  # Firing while turning 90 degrees: side-on muzzle flashes and tracers
+  - {id: w_tommygun_side,     start: sy1_wall, do: [use Tommygun, hold 3, +attack, turn 90 in 3, -attack, hold 1], shots: [3.5, 4.5, 5.5, 6.5]}
+
+  # Maps: 3 s still, then a 360 degree turn in 20 s; a shot every 45 degrees
+  - {id: m_sr1,    start: sr1_spawn,    do: [hold 3, turn 360 in 20], shots: {every: 2.5, from: 3, to: 23}}
+  - {id: m_bar_sr, start: bar_sr_spawn, do: [hold 3, turn 360 in 20], shots: {every: 2.5, from: 3, to: 23}}
+  - {id: m_pv_h,   start: pv_h_spawn,   do: [hold 3, turn 360 in 20], shots: {every: 2.5, from: 3, to: 23}}
+  - {id: m_sy1,    start: sy1_spawn,    do: [hold 3, turn 360 in 20], shots: {every: 2.5, from: 3, to: 23}}
+  - {id: m_steel1, start: steel1_spawn, do: [hold 3, turn 360 in 20], shots: {every: 2.5, from: 3, to: 23}}
+  - {id: m_ty1,    start: ty1_spawn,    do: [hold 3, turn 360 in 20], shots: {every: 2.5, from: 3, to: 23}}
+  - {id: m_rc1,    start: rc1_window,   do: [hold 3, turn 360 in 20], shots: {every: 2.5, from: 3, to: 23}}
+
+  # Effects: steel1's fire corner and lit wall; blood at the sy1 wall
+  - {id: e_explosion, start: steel1_fire, do: [use Bazooka, hold 3, +attack, hold 0.2, -attack, hold 4], shots: [3.3, 3.5, 3.8, 4.5, 6.0]}
+  - {id: e_grenade,   start: steel1_fire, do: [use Grenade Launcher, hold 3, +attack, hold 1.5, -attack, hold 4], shots: [3.5, 4.2, 5.0, 6.0, 8.0]}
+  - {id: e_blood,     start: sy1_wall,    do: [spawn cast_punk, use Tommygun, hold 3, +attack, hold 2, -attack, hold 3], shots: [3.2, 3.8, 4.6, 5.5, 7.5]}
+  - {id: e_dlights,   start: steel1_wall, do: [use Tommygun, hold 3, +attack, hold 2, -attack, hold 1], shots: [3.05, 3.15, 3.6, 4.4]}
+
+  # Real play: the demo that ships in the install (pv_h and beyond). Not generated.
+  # Shots every 5 s, plus the explosions (21.9-47.9 s, 114.9 s) and the player's flame thrower in the crate room (83.5-86.2 s)
+  - {id: g_poison, demo: poison.dm2, shots: [1, 6, 11, 16, 21, 21.9, 23.9, 26, 31, 36, 41, 45.9, 46, 46.9, 47.9, 51, 56, 61, 66, 71, 76, 81, 83.5, 84.1, 85, 85.3, 85.6, 85.9, 86, 86.2, 91, 96, 101, 106, 111, 114.9, 115.9, 116, 121]}

@@ -1,0 +1,397 @@
+"""Suite commands that run the game: record the demos, bake reference pictures, check a new build against them.
+
+Store layout (--store DIR, one folder per suite):
+  <store>/<suite>/demos/<demo>.dm2               recorded demos (and fixed ones copied from the recording install)
+  <store>/<suite>/demos/demos.json               their hashes and where they were recorded
+  <store>/<suite>/refs/<ref>/<profile>/<id>/     one capture session per scenario (meta.json, shots/A_n, B_n)
+  <store>/<suite>/refs/<ref>/<profile>/bake.json what produced the pictures (install hashes, settings, demo hashes)
+A check writes <out>/<profile>/<id>/ (the new build's capture session), diff pictures and summary.json / summary.html.
+
+The references hold pictures of the game: keep the store out of any repository.
+"""
+import argparse
+import html
+import json
+import os
+import shutil
+import time
+
+from . import __version__, compare, imageio, procs, session, suite
+from .install import sha256_file
+
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def suite_dir(store, st):
+    return os.path.join(os.path.abspath(store), st["suite"])
+
+
+def demos_dir(store, st):
+    return os.path.join(suite_dir(store, st), "demos")
+
+
+def load_json(path, default=None):
+    if not os.path.isfile(path):
+        return default
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=1)
+    os.replace(tmp, path)
+
+
+def install_hashes(root):
+    out = {}
+    for rel in ("kingpin.exe", "ref_gl.dll", "main/gamex86.dll", "wsock32.dll"):
+        p = os.path.join(root, rel)
+        out[rel] = sha256_file(p) if os.path.isfile(p) else None
+    return out
+
+
+def frames_for(sc):
+    """(frames list or None, every-N or None) for a scenario's shots."""
+    sh = sc["shots"]
+    if isinstance(sh, list):
+        return sorted({suite.frame_for(t) for t in sh}), None
+    return None, max(1, int(round(sh["every"] * suite.DEMO_RATE)))
+
+
+def selected(st, only):
+    if not only:
+        return st["scenarios"]
+    want = set(only.split(","))
+    unknown = want - {s["id"] for s in st["scenarios"]}
+    if unknown:
+        raise suite.SuiteError("unknown scenario(s): %s" % ", ".join(sorted(unknown)))
+    return [s for s in st["scenarios"] if s["id"] in want]
+
+
+# ---------------------------------------------------------------- record
+
+def record(st, game, store, only=None, timeout=180):
+    """Record the generated scenarios' demos on `game` (the retail install) and keep them in the store."""
+    game = os.path.abspath(game)
+    ddir = demos_dir(store, st)
+    os.makedirs(ddir, exist_ok=True)
+    index = load_json(os.path.join(ddir, "demos.json"), {})
+    hashes = install_hashes(game)
+    failed = []
+    with procs.Lock():
+        if procs.game_running():
+            raise procs.BusyError("Kingpin is running: close it first")
+        for sc in selected(st, only):
+            if not sc["generated"]:
+                src = os.path.join(game, "main", "demos", sc["demo"])
+                if not os.path.isfile(src):
+                    failed.append("%s: %s is not in %s" % (sc["id"], sc["demo"], game))
+                    continue
+                shutil.copyfile(src, os.path.join(ddir, sc["demo"]))
+                index[sc["demo"]] = {"sha256": sha256_file(src), "scenario": sc["id"], "fixed": True,
+                                     "copied_from": hashes, "date": time.strftime("%Y-%m-%d %H:%M:%S")}
+                log("%s: copied %s" % (sc["id"], sc["demo"]))
+                continue
+            err = record_one(st, sc, game, ddir, timeout)
+            if err:
+                failed.append("%s: %s" % (sc["id"], err))
+                log("%s: FAILED: %s" % (sc["id"], err))
+                continue
+            path = os.path.join(ddir, sc["demo"])
+            index[sc["demo"]] = {"sha256": sha256_file(path), "scenario": sc["id"], "map": sc["map"],
+                                 "length": sc["length"], "recorded_on": hashes, "suite_version": st["version"],
+                                 "date": time.strftime("%Y-%m-%d %H:%M:%S")}
+            save_json(os.path.join(ddir, "demos.json"), index)
+            log("%s: recorded %s (%d bytes)" % (sc["id"], sc["demo"], os.path.getsize(path)))
+    save_json(os.path.join(ddir, "demos.json"), index)
+    return failed
+
+
+def record_one(st, sc, game, ddir, timeout):
+    import subprocess
+    main = os.path.join(game, "main")
+    cfg = os.path.join(main, "kpb_rec_%s.cfg" % sc["id"])
+    made = os.path.join(main, "demos", sc["demo"])
+    log_path = os.path.join(main, "qconsole.log")
+    if os.path.exists(made):
+        return "%s already exists in the install (not ours): move it away first" % made
+    with open(cfg, "wb") as f:
+        f.write(suite.record_script(st, sc["id"]).encode("ascii"))
+    if os.path.exists(log_path):
+        os.remove(log_path)
+    proc = subprocess.Popen([os.path.join(game, "kingpin.exe")] + suite.record_args(st, sc["id"]), cwd=game)
+    release = procs.die_with_us(proc)
+    err = ""
+    try:
+        deadline = time.time() + max(timeout, sc["length"] + 60)
+        while time.time() < deadline:
+            if suite.DONE in procs.read_text(log_path):
+                time.sleep(1.0)               # let `stop` close the file
+                break
+            if proc.poll() is not None:
+                err = "the game exited (code %s) before the script finished" % proc.returncode
+                break
+            time.sleep(0.5)
+        else:
+            err = "timed out"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        release()
+        os.remove(cfg)
+    if not err and not os.path.isfile(made):
+        err = "no demo was written (the game's log: %s)" % log_path
+    if err:
+        if os.path.isfile(made):
+            os.remove(made)
+        return err
+    shutil.move(made, os.path.join(ddir, sc["demo"]))
+    return ""
+
+
+# ---------------------------------------------------------------- demos in an install
+
+class DemoPlacer:
+    """Copies the suite's demos into an install's main/demos for a session and removes the copies afterwards.
+    A different file of the same name in the install is an error: it is never overwritten."""
+
+    def __init__(self, st, store, game):
+        self.ddir = demos_dir(store, st)
+        self.index = load_json(os.path.join(self.ddir, "demos.json"), {})
+        self.dest = os.path.join(os.path.abspath(game), "main", "demos")
+        self.added = []
+
+    def place(self, demo):
+        src = os.path.join(self.ddir, demo)
+        if demo not in self.index or not os.path.isfile(src):
+            raise suite.SuiteError("%s is not in the store: run `suite record` first" % demo)
+        want = self.index[demo]["sha256"]
+        if sha256_file(src) != want:
+            raise suite.SuiteError("%s in the store does not match demos.json" % demo)
+        dst = os.path.join(self.dest, demo)
+        if os.path.isfile(dst):
+            if sha256_file(dst) != want:
+                raise suite.SuiteError("%s holds a different %s: move it away first" % (self.dest, demo))
+            return want
+        os.makedirs(self.dest, exist_ok=True)
+        shutil.copyfile(src, dst)
+        self.added.append(dst)
+        return want
+
+    def remove(self):
+        for p in self.added:
+            if os.path.isfile(p):
+                os.remove(p)
+        self.added = []
+
+
+# ---------------------------------------------------------------- one capture session
+
+def capture(game, demo, sc, settings, out, runs, capture_mode="gl", timeout=300):
+    frames, every = frames_for(sc)
+    a = argparse.Namespace(a=game, b=game, demo=demo, frames=",".join(map(str, frames)) if frames else None,
+                           every=every, runs=runs, set=[list(x) for x in settings], config=None, out=out,
+                           timeout=timeout, capture=capture_mode, capture_a=None, capture_b=None, count="depth",
+                           wrap_gl=None, wrap_ref=None, window_interval=1.0, no_report=True, pictures_only=True)
+    rc = session.run_session(a)
+    return rc, load_json(os.path.join(out, "meta.json"), {})
+
+
+def shot_images(out, meta, frame):
+    imgs = []
+    for r in meta.get("runs", []):
+        if r.get("kind") == "capture" and r.get("ok") and r.get("shot_dir"):
+            p = os.path.join(out, r["shot_dir"], "kpshot_%d.tga" % frame)
+            if os.path.isfile(p):
+                imgs.append(imageio.read_tga(p))
+    return imgs
+
+
+def captured_frames(meta):
+    return list(meta.get("frames") or [])
+
+
+# ---------------------------------------------------------------- bake
+
+def bake(st, game, store, ref, profile, only=None, runs=2, force=False, capture_mode="gl"):
+    """Capture `game` as reference `ref` for one profile: 2 x runs pictures per frame (both sides of a session)."""
+    if profile not in st["profiles"]:
+        raise suite.SuiteError("no profile %r" % profile)
+    p = st["profiles"][profile]
+    if p["against"] != ref:
+        log("note: profile %s compares against %r, not %r" % (profile, p["against"], ref))
+    game = os.path.abspath(game)
+    base = os.path.join(suite_dir(store, st), "refs", ref, profile)
+    bake_path = os.path.join(base, "bake.json")
+    rec = load_json(bake_path, None) or {"suite": st["suite"], "suite_version": st["version"], "ref": ref,
+                                         "profile": profile, "scenarios": {}}
+    hashes = install_hashes(game)
+    if rec.get("install") and rec["install"] != hashes and not force:
+        raise suite.SuiteError("%s was baked from a different install; use --force to replace it" % bake_path)
+    rec.update(install=hashes, install_path=game, settings=suite.capture_settings(st, profile, False),
+               resolution=[p["width"], p["height"]], tool_version=__version__,
+               date=time.strftime("%Y-%m-%d %H:%M:%S"))
+    placer = DemoPlacer(st, store, game)
+    problems = []
+    try:
+        for sc in selected(st, only):
+            out = os.path.join(base, sc["id"])
+            if os.path.exists(os.path.join(out, "meta.json")):
+                if not force:
+                    log("%s: already baked (use --force to bake again)" % sc["id"])
+                    continue
+                shutil.rmtree(out)
+            demo_hash = placer.place(sc["demo"])
+            log("== %s %s: %s" % (ref, profile, sc["id"]))
+            rc, meta = capture(game, sc["demo"], sc, rec["settings"], out, runs, capture_mode)
+            err = check_capture(meta, out, p)
+            if rc or err:
+                problems.append("%s: %s" % (sc["id"], err or "capture failed (exit %d)" % rc))
+            rec["scenarios"][sc["id"]] = {"demo": sc["demo"], "demo_sha256": demo_hash, "frames": captured_frames(meta),
+                                         "ok": not (rc or err), "error": err}
+            save_json(bake_path, rec)
+    finally:
+        placer.remove()
+    return problems
+
+
+def check_capture(meta, out, profile):
+    """'' or what is wrong with a capture session (no pictures, wrong size)."""
+    frames = captured_frames(meta)
+    if not frames:
+        return "no frames were captured"
+    imgs = shot_images(out, meta, frames[0])
+    if not imgs:
+        return "frame %d was not saved" % frames[0]
+    w, h = imgs[0].w, imgs[0].h
+    if (w, h) != (profile["width"], profile["height"]):
+        return "pictures are %dx%d, the profile wants %dx%d (check the profile's settings)" % (
+            w, h, profile["width"], profile["height"])
+    return ""
+
+
+# ---------------------------------------------------------------- run (check a new build)
+
+def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl"):
+    game = os.path.abspath(game)
+    out = os.path.abspath(out)
+    if os.path.exists(os.path.join(out, "summary.json")):
+        raise suite.SuiteError("%s already holds a result: choose another --out" % out)
+    names = profiles.split(",") if profiles else list(st["profiles"])
+    summary = {"suite": st["suite"], "suite_version": st["version"], "tool_version": __version__,
+               "install": install_hashes(game), "install_path": game, "date": time.strftime("%Y-%m-%d %H:%M:%S"),
+               "profiles": {}}
+    placer = DemoPlacer(st, store, game)
+    try:
+        for name in names:
+            if name not in st["profiles"]:
+                raise suite.SuiteError("no profile %r" % name)
+            p = st["profiles"][name]
+            base = os.path.join(suite_dir(store, st), "refs", p["against"], name)
+            bake_rec = load_json(os.path.join(base, "bake.json"))
+            if not bake_rec:
+                raise suite.SuiteError("profile %s: no baked reference %r (run `suite bake` first)" % (name, p["against"]))
+            settings = suite.capture_settings(st, name, True)
+            prof = {"against": p["against"], "reference_install": bake_rec.get("install"), "settings": settings,
+                    "scenarios": {}}
+            summary["profiles"][name] = prof
+            for sc in selected(st, only):
+                ref_sc = bake_rec["scenarios"].get(sc["id"])
+                row = {"demo": sc["demo"], "frames": []}
+                prof["scenarios"][sc["id"]] = row
+                if not ref_sc or not ref_sc.get("ok"):
+                    row["error"] = "no usable reference for this scenario"
+                    continue
+                demo_hash = placer.place(sc["demo"])
+                if demo_hash != ref_sc["demo_sha256"]:
+                    row["error"] = "the reference was baked from another version of %s: bake again" % sc["demo"]
+                    continue
+                sout = os.path.join(out, name, sc["id"])
+                log("== %s vs %s: %s" % (name, p["against"], sc["id"]))
+                rc, meta = capture(game, sc["demo"], sc, settings, sout, runs, capture_mode)
+                if rc:
+                    row["error"] = "capture failed (exit %d)" % rc
+                ref_dir = os.path.join(base, sc["id"])
+                ref_meta = load_json(os.path.join(ref_dir, "meta.json"), {})
+                row["frames"] = compare_scenario(ref_dir, ref_meta, sout, meta, ref_sc["frames"],
+                                                 os.path.join(out, name, sc["id"], "diff"))
+                row["verdict"] = worst([f["verdict"] for f in row["frames"]])
+                save_json(os.path.join(out, "summary.json"), summary)
+    finally:
+        placer.remove()
+    save_json(os.path.join(out, "summary.json"), summary)
+    write_html(out, summary)
+    return summary
+
+
+ORDER = ["DIFFERENT", "MISSING", "UNALIGNED", "UNCLEAR", "TINY", "SAME"]
+
+
+def worst(verdicts):
+    if not verdicts:
+        return "MISSING"
+    return min(verdicts, key=lambda v: ORDER.index(v) if v in ORDER else 0)
+
+
+def compare_scenario(ref_dir, ref_meta, new_dir, new_meta, frames, diff_dir):
+    rows = []
+    for f in frames:
+        ref_imgs = shot_images(ref_dir, ref_meta, f)
+        new_imgs = shot_images(new_dir, new_meta, f)
+        rec = compare.compare_frame(ref_imgs, new_imgs)
+        rec["frame"] = f
+        rec["time"] = round((f - 1) / suite.DEMO_RATE, 3)
+        if rec["verdict"] in ("DIFFERENT", "TINY") and ref_imgs and new_imgs and "note" not in rec:
+            os.makedirs(diff_dir, exist_ok=True)
+            p = os.path.join(diff_dir, "diff_%d.png" % f)
+            imageio.write_png(p, compare.diff_image(ref_imgs[0], new_imgs[0]))
+            rec["diff"] = os.path.relpath(p, os.path.dirname(os.path.dirname(os.path.dirname(diff_dir))))
+        rows.append(rec)
+    return rows
+
+
+def headline(summary):
+    lines = []
+    for name, prof in summary["profiles"].items():
+        counts = {}
+        for sid, row in prof["scenarios"].items():
+            v = "ERROR" if row.get("error") and not row.get("frames") else row.get("verdict", "MISSING")
+            counts.setdefault(v, []).append(sid)
+        bad = counts.get("DIFFERENT", []) + counts.get("ERROR", []) + counts.get("MISSING", [])
+        lines.append("%s vs %s: %s" % (name, prof["against"], ", ".join(
+            "%d %s" % (len(v), k) for k, v in sorted(counts.items(), key=lambda kv: ORDER.index(kv[0]) if kv[0] in ORDER else -1))))
+        if bad:
+            lines.append("  look at: " + ", ".join(bad))
+    return lines
+
+
+def write_html(out, summary):
+    e = html.escape
+    parts = ["<!doctype html><meta charset='utf-8'><title>kp-bench suite %s</title>" % e(summary["suite"]),
+             "<style>body{font:14px system-ui,sans-serif;margin:16px;background:#fff;color:#111}"
+             "table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:3px 6px;text-align:left}"
+             ".DIFFERENT,.ERROR,.MISSING{background:#fdd}.UNCLEAR,.UNALIGNED{background:#ffd}.SAME,.TINY{background:#dfd}"
+             "img{max-width:480px}</style>",
+             "<h1>kp-bench suite %s</h1><p>%s, %s</p>" % (e(summary["suite"]), e(summary["install_path"]), e(summary["date"])),
+             "<pre>%s</pre>" % e("\n".join(headline(summary)))]
+    for name, prof in summary["profiles"].items():
+        parts.append("<h2>%s vs %s</h2><table><tr><th>scenario</th><th>verdict</th><th>frames</th></tr>" % (
+            e(name), e(prof["against"])))
+        for sid, row in prof["scenarios"].items():
+            v = "ERROR" if row.get("error") and not row.get("frames") else row.get("verdict", "MISSING")
+            cells = " ".join("<span class='%s'>%.2fs %s</span>%s" % (
+                e(f["verdict"]), f["time"], e(f["verdict"]),
+                " <a href='%s'>diff</a>" % e(f["diff"].replace(os.sep, "/")) if f.get("diff") else "")
+                for f in row.get("frames", []))
+            parts.append("<tr><td>%s</td><td class='%s'>%s%s</td><td>%s</td></tr>" % (
+                e(sid), e(v), e(v), "<br>" + e(row["error"]) if row.get("error") else "", cells))
+        parts.append("</table>")
+    with open(os.path.join(out, "summary.html"), "w", encoding="utf-8") as f:
+        f.write("\n".join(parts))

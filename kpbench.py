@@ -5,6 +5,10 @@
   kpbench.py report OUTDIR
   kpbench.py diff   DIR_A DIR_B [--out DIR] [--tolerance N]
   kpbench.py restore --game DIR
+  kpbench.py suite  check SUITE.yaml | script SUITE.yaml ID [--out DIR]
+  kpbench.py suite  record SUITE.yaml --game RETAIL --store DIR
+  kpbench.py suite  bake SUITE.yaml --game DIR --store DIR --ref NAME --profile P
+  kpbench.py suite  run SUITE.yaml --game NEW --store DIR --out DIR
 
 Standard library only (Python 3.10+). Windows.
 """
@@ -67,7 +71,42 @@ def main(argv=None):
     s.add_argument("--accept", action="store_true", help="drop the manifest even if some files differ from before the session "
                                                          "(you changed them yourself)")
 
+    u = sub.add_parser("suite", help="check a suite file, or write the console script that records a scenario's demo")
+    usub = u.add_subparsers(dest="suite_cmd", required=True)
+    uc = usub.add_parser("check", help="read and check a suite file; list its scenarios")
+    uc.add_argument("file")
+    us = usub.add_parser("script", help="write kpb_rec_ID.cfg, the console script that records scenario ID")
+    us.add_argument("file")
+    us.add_argument("id")
+    us.add_argument("--out", default=".", help="folder to write the script to (default: here)")
+    ur = usub.add_parser("record", help="record the suite's demos on a retail install and keep them in the store")
+    ur.add_argument("file")
+    ur.add_argument("--game", required=True, help="the retail install to record on")
+    ur.add_argument("--store", required=True, help="folder for the suite's demos and references (keep it out of any repository)")
+    ur.add_argument("--only", help="comma-separated scenario ids")
+    ub = usub.add_parser("bake", help="capture an install's pictures as a named reference for one profile")
+    ub.add_argument("file")
+    ub.add_argument("--game", required=True)
+    ub.add_argument("--store", required=True)
+    ub.add_argument("--ref", required=True, help="reference name, e.g. retail or patch (profiles name it in `against`)")
+    ub.add_argument("--profile", required=True)
+    ub.add_argument("--only", help="comma-separated scenario ids")
+    ub.add_argument("--runs", type=int, default=2, help="sessions per scenario; each gives two pictures per frame (default 2)")
+    ub.add_argument("--force", action="store_true", help="bake again over existing pictures")
+    ub.add_argument("--capture", choices=session.MODES, default="gl")
+    uu = usub.add_parser("run", help="capture a new build and compare it with the baked references")
+    uu.add_argument("file")
+    uu.add_argument("--game", required=True, help="the install to check")
+    uu.add_argument("--store", required=True)
+    uu.add_argument("--out", required=True, help="result folder (summary.html)")
+    uu.add_argument("--profiles", help="comma-separated profiles (default: all)")
+    uu.add_argument("--only", help="comma-separated scenario ids")
+    uu.add_argument("--runs", type=int, default=1, help="sessions per scenario (default 1: two pictures per frame)")
+    uu.add_argument("--capture", choices=session.MODES, default="gl")
+
     a = ap.parse_args(argv)
+    if a.cmd == "suite":
+        return cmd_suite(a)
     if a.cmd == "run":
         if os.path.exists(os.path.join(a.out, "meta.json")):
             raise SystemExit("%s already holds a result: choose another --out" % os.path.abspath(a.out))
@@ -103,6 +142,58 @@ def main(argv=None):
         except procs.BusyError as e:
             print("error: %s" % e, file=sys.stderr)
             return 1
+
+
+def cmd_suite(a):
+    from kpb import suite
+    try:
+        st = suite.load(a.file)
+        if a.suite_cmd == "check":
+            print("%s v%s: %d scenarios, profiles %s" % (st["suite"], st["version"], len(st["scenarios"]),
+                                                       ", ".join("%s (%dx%d vs %s)" % (k, p["width"], p["height"], p["against"])
+                                                                 for k, p in st["profiles"].items())))
+            for row in suite.describe(st):
+                print(row)
+            todo = sorted(k for k, v in st["starts"].items() if not v["moves"])
+            if todo:
+                print("starts without moves (the map's spawn point is used): " + ", ".join(todo))
+            return 0
+        if a.suite_cmd in ("record", "bake", "run"):
+            return cmd_suite_game(a, st)
+        text = suite.record_script(st, a.id)
+    except suite.SuiteError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    os.makedirs(a.out, exist_ok=True)
+    path = os.path.join(a.out, "kpb_rec_%s.cfg" % a.id)
+    with open(path, "wb") as f:
+        text = text.encode("ascii")
+        f.write(text)
+    print(path)
+    return 0
+
+
+def cmd_suite_game(a, st):
+    from kpb import procs, suiterun
+    try:
+        if a.suite_cmd == "record":
+            failed = suiterun.record(st, a.game, a.store, a.only)
+        elif a.suite_cmd == "bake":
+            failed = suiterun.bake(st, a.game, a.store, a.ref, a.profile, a.only, a.runs, a.force, a.capture)
+        else:
+            summary = suiterun.run(st, a.game, a.store, a.out, a.profiles, a.only, a.runs, a.capture)
+            for line in suiterun.headline(summary):
+                print(line)
+            print("report: " + os.path.join(os.path.abspath(a.out), "summary.html"))
+            bad = [r for p in summary["profiles"].values() for r in p["scenarios"].values()
+                   if r.get("error") or r.get("verdict") in ("DIFFERENT", "MISSING")]
+            return 1 if bad else 0
+    except procs.BusyError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    for f in failed:
+        print("FAILED: " + f, file=sys.stderr)
+    return 1 if failed else 0
 
 
 def cmd_diff(a):

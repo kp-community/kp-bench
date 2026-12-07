@@ -2,7 +2,7 @@
 
     python tools/package.py [--out dist]
 
-The zip holds kpbench.py, the kpb package, the tests, the two prebuilt capture DLLs with their source, README.md and LICENSE, all in a
+The zip holds kpbench.py, the kpb package, the tests, the suite files, the two prebuilt capture DLLs with their source, README.md and LICENSE, all in a
 folder named kp-bench-VERSION. The version comes from kpb/__init__.py.
 """
 import argparse
@@ -16,7 +16,7 @@ sys.path.insert(0, ROOT)
 from kpb import __version__  # noqa: E402
 
 FILES = ["README.md", "LICENSE", "kpbench.py"]
-FOLDERS = {"kpb": (".py",), "tests": (".py",), "wrap": (".dll", ".c", ".h", ".def", ".inc", ".py", ".cmd")}
+FOLDERS = {"kpb": (".py",), "tests": (".py",), "suites": (".yaml",), "wrap": (".dll", ".c", ".h", ".def", ".inc", ".py", ".cmd")}
 
 
 def main():

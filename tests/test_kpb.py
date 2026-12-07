@@ -331,5 +331,219 @@ class Privacy(unittest.TestCase):
                 self.assertIn("gl_mode", text)
 
 
+class RunScript(unittest.TestCase):
+    def test_run_cfg_and_argv_limit(self):
+        self.assertEqual(session.run_cfg_text("0").splitlines(),
+                         ["set timedemo 1", "gl_swapinterval 1", "gl_swapinterval 0", "echo " + cvars.BEGIN, "cvarlist",
+                          "echo " + cvars.END])
+        self.assertNotIn("gl_swapinterval", session.run_cfg_text(None))
+        session.check_argv(["w"] * (session.MAX_ARGV - 1))           # 49 words + the program name: allowed
+        with self.assertRaises(install.InstallError):
+            session.check_argv(["w"] * session.MAX_ARGV)
+
+
+class YamlMini(unittest.TestCase):
+    def test_subset(self):
+        from kpb import yamlmini
+        doc = yamlmini.loads(
+            "# c\n"
+            "a: 1\n"
+            "b: x y  # trailing comment\n"
+            "c: [give all, use Heavy machinegun, 2.5]\n"
+            "d: {every: 2.5, from: 3}\n"
+            "e:\n"
+            "  f: '#not a comment'\n"
+            "  g: true\n"
+            "h:\n"
+            "  - id: one\n"
+            "    k: [1, 2]\n"
+            "  - {id: two}\n"
+            "  - plain\n")
+        self.assertEqual(doc, {"a": 1, "b": "x y", "c": ["give all", "use Heavy machinegun", 2.5],
+                               "d": {"every": 2.5, "from": 3}, "e": {"f": "#not a comment", "g": True},
+                               "h": [{"id": "one", "k": [1, 2]}, {"id": "two"}, "plain"]})
+
+    def test_refuses(self):
+        from kpb import yamlmini
+        for bad in ("a: [1, 2\n", "a: 1\n   b: 2\n", "a: &x 1\n", "a: 1\na: 2\n", "\ta: 1\n"):
+            with self.assertRaises(yamlmini.YamlError, msg=bad):
+                yamlmini.loads(bad)
+
+
+class Suite(unittest.TestCase):
+    DOC = ("suite: t\nversion: 1\n"
+           "profiles:\n  retail: {resolution: 1600x1200, against: retail}\n"
+           "starts:\n  s: {map: sr1, moves: [noclip, forward 1.5, noclip]}\n"
+           "weapon_setup: [give all]\n"
+           "scenarios:\n"
+           "  - {id: w_x, start: s, do: [use Pistol, hold 3, +attack, turn -90 in 2, -attack], shots: [3.1, 5]}\n"
+           "  - {id: m_x, start: s, do: [hold 1, turn 360 in 4], shots: {every: 1, from: 1, to: 5}}\n"
+           "  - {id: g_x, demo: poison.dm2, shots: {every: 5, from: 1}}\n")
+
+    def load(self, text=None):
+        from kpb import suite, yamlmini
+        return suite.check(yamlmini.loads(text or self.DOC))
+
+    def test_load_and_script(self):
+        from kpb import suite
+        st = self.load()
+        self.assertEqual([s["id"] for s in st["scenarios"]], ["w_x", "m_x", "g_x"])
+        self.assertEqual(st["scenarios"][1]["shots"], [1, 2, 3, 4, 5])
+        self.assertEqual(st["scenarios"][0]["length"], 5)
+        text = suite.record_script(st, "w_x")
+        cmds = [ln for ln in text.splitlines() if not ln.startswith(("//", "alias"))]
+        waits = sum(int(c[3:]) for c in cmds if c.startswith("kpw"))
+        # load 5 s + move 1.5 s + pre-record 1 s, then hold 3 s + turn 2 s, at 200 waits per second
+        self.assertEqual(waits, (5 + 1.5 + 1 + 3 + 2) * suite.WAITS_PER_SECOND)
+        before = cmds[:cmds.index("record kpb_w_x")]
+        self.assertEqual(sum(int(c[3:]) for c in before if c.startswith("kpw")), 7.5 * suite.WAITS_PER_SECOND)
+        self.assertIn("set cl_yawspeed 45", cmds)
+        self.assertIn("+left", cmds)
+        self.assertLess(cmds.index("give all"), cmds.index("record kpb_w_x"))
+        self.assertEqual(cmds[-2:], ["stop", "echo " + suite.DONE])
+        self.assertNotIn("quit", cmds)
+        args = suite.record_args(st, "w_x")
+        self.assertEqual(args[-4:], ["+map", "sr1", "+exec", "kpb_rec_w_x.cfg"])
+        for k, v in (("fixedtime", "10"), ("cl_maxfps", "100"), ("in_mouse", "0")):
+            self.assertIn(["+set", k, v], [args[i:i + 3] for i in range(0, len(args) - 2, 3)])
+        with self.assertRaises(suite.SuiteError):
+            suite.record_script(st, "g_x")
+
+    def test_errors(self):
+        from kpb import suite
+        for bad in (self.DOC.replace("start: s, do: [use", "start: nowhere, do: [use"),
+                    self.DOC.replace("[use Pistol,", "[tap two words,"),
+                    self.DOC.replace("shots: [3.1, 5]", "shots: [3.1, 9]"),
+                    self.DOC.replace("turn -90 in 2", "turn -90 2"),
+                    self.DOC.replace("use Pistol", "use Pistol; quit"),
+                    self.DOC.replace("1600x1200", "big")):
+            with self.assertRaises(suite.SuiteError, msg=bad):
+                self.load(bad)
+
+    def test_standard_suite_loads(self):
+        from kpb import suite
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        st = suite.load(os.path.join(here, "suites", "standard.yaml"))
+        self.assertEqual(len(st["scenarios"]), 23)
+        for sc in st["scenarios"]:
+            if sc["generated"]:
+                suite.record_script(st, sc["id"])
+
+    def test_frame_for(self):
+        from kpb import suite
+        self.assertEqual(suite.frame_for(0), 1)
+        self.assertEqual(suite.frame_for(3.2), 33)
+        self.assertEqual(suite.frame_for(23), 231)
+
+
+class SuiteRun(unittest.TestCase):
+    """bake / run with the game replaced by a fake capture that writes pictures."""
+    DOC = ("suite: t\nversion: 1\nclassic_look: {r_post: 0}\n"
+           "profiles:\n  small: {resolution: 8x6, against: retail, ref_set: {gl_mode: 6}, new_set: {vid_size: 8x6}}\n"
+           "starts:\n  s: {map: sr1, moves: []}\n"
+           "scenarios:\n"
+           "  - {id: a, start: s, do: [hold 1], shots: [0.5, 1]}\n"
+           "  - {id: b, start: s, do: [hold 1], shots: [1]}\n")
+
+    def setUp(self):
+        from kpb import suite, suiterun, yamlmini
+        self.suite, self.run_mod = suite, suiterun
+        self.st = suite.check(yamlmini.loads(self.DOC))
+        self.tmp = tempfile.TemporaryDirectory()
+        t = self.tmp.name
+        self.store = os.path.join(t, "store")
+        self.game = os.path.join(t, "game")
+        os.makedirs(os.path.join(self.game, "main", "demos"))
+        for n in ("kingpin.exe", "ref_gl.dll"):
+            with open(os.path.join(self.game, n), "wb") as f:
+                f.write(n.encode())
+        ddir = suiterun.demos_dir(self.store, self.st)
+        os.makedirs(ddir)
+        index = {}
+        for sid in ("a", "b"):
+            p = os.path.join(ddir, "kpb_%s.dm2" % sid)
+            with open(p, "wb") as f:
+                f.write(b"demo " + sid.encode())
+            index["kpb_%s.dm2" % sid] = {"sha256": install.sha256_file(p)}
+        suiterun.save_json(os.path.join(ddir, "demos.json"), index)
+        self.shift = {}                 # scenario id -> pixel shift of the fake capture
+        self.calls = []
+        self.orig_capture = suiterun.capture
+        suiterun.capture = self.fake_capture
+
+    def tearDown(self):
+        self.run_mod.capture = self.orig_capture
+        self.tmp.cleanup()
+
+    def fake_capture(self, game, demo, sc, settings, out, runs, capture_mode="gl", timeout=300):
+        self.calls.append((sc["id"], list(settings)))
+        self.assertTrue(os.path.isfile(os.path.join(game, "main", "demos", demo)), "demo placed in the install")
+        frames, _ = self.run_mod.frames_for(sc)
+        meta = {"frames": frames, "runs": []}
+        for i in range(runs):
+            for side in "AB":
+                d = os.path.join(out, "shots", "%s_%d" % (side, i + 1))
+                os.makedirs(d, exist_ok=True)
+                for f in frames:
+                    imageio.write_tga(os.path.join(d, "kpshot_%d.tga" % f), gradient(8, 6, self.shift.get(sc["id"], 0)))
+                meta["runs"].append({"side": side, "kind": "capture", "ok": True, "shot_dir": os.path.relpath(d, out)})
+        self.run_mod.save_json(os.path.join(out, "meta.json"), meta)
+        return 0, meta
+
+    def test_frames(self):
+        self.assertEqual(self.run_mod.frames_for(self.st["scenarios"][0]), ([6, 11], None))
+        self.assertEqual(self.run_mod.worst(["SAME", "UNCLEAR", "TINY"]), "UNCLEAR")
+        self.assertEqual(self.run_mod.worst(["SAME", "DIFFERENT"]), "DIFFERENT")
+
+    def test_bake_then_run(self):
+        sr = self.run_mod
+        self.assertEqual(sr.bake(self.st, self.game, self.store, "retail", "small"), [])
+        self.assertEqual(self.calls[0], ("a", [("gl_mode", "6")]))
+        self.assertEqual(os.listdir(os.path.join(self.game, "main", "demos")), [], "demo copies removed afterwards")
+        bake_rec = sr.load_json(os.path.join(sr.suite_dir(self.store, self.st), "refs", "retail", "small", "bake.json"))
+        self.assertTrue(bake_rec["scenarios"]["a"]["ok"])
+        self.assertEqual(bake_rec["scenarios"]["a"]["frames"], [6, 11])
+        self.calls.clear()
+        self.shift["b"] = 5                                    # the new build draws scenario b differently
+        out = os.path.join(self.tmp.name, "out")
+        summary = sr.run(self.st, self.game, self.store, out)
+        self.assertEqual(self.calls[0][1], [("r_post", "0"), ("vid_size", "8x6")], "classic look, then new_set")
+        sc = summary["profiles"]["small"]["scenarios"]
+        self.assertEqual(sc["a"]["verdict"], "SAME")
+        self.assertEqual(sc["b"]["verdict"], "DIFFERENT")
+        self.assertTrue(os.path.isfile(os.path.join(out, sc["b"]["frames"][0]["diff"])))
+        self.assertTrue(os.path.isfile(os.path.join(out, "summary.html")))
+        self.assertIn("look at: b", "\n".join(sr.headline(summary)))
+        with self.assertRaises(self.suite.SuiteError):
+            sr.run(self.st, self.game, self.store, out)        # --out already used
+
+    def test_wrong_size_and_changed_demo(self):
+        sr = self.run_mod
+        st = self.suite.check(__import__("kpb.yamlmini", fromlist=["x"]).loads(self.DOC.replace("8x6", "16x12")))
+        probs = sr.bake(st, self.game, self.store, "retail", "small", only="a")
+        self.assertTrue(probs and "8x6" in probs[0], probs)
+        # a demo that changed after the bake must not be compared
+        self.assertEqual(sr.bake(self.st, self.game, self.store, "retail", "small", force=True), [])
+        ddir = sr.demos_dir(self.store, self.st)
+        p = os.path.join(ddir, "kpb_a.dm2")
+        with open(p, "wb") as f:
+            f.write(b"recorded again")
+        idx = sr.load_json(os.path.join(ddir, "demos.json"))
+        idx["kpb_a.dm2"]["sha256"] = install.sha256_file(p)
+        sr.save_json(os.path.join(ddir, "demos.json"), idx)
+        summary = sr.run(self.st, self.game, self.store, os.path.join(self.tmp.name, "out2"), only="a")
+        self.assertIn("bake again", summary["profiles"]["small"]["scenarios"]["a"]["error"])
+
+    def test_placer_never_overwrites(self):
+        sr = self.run_mod
+        with open(os.path.join(self.game, "main", "demos", "kpb_a.dm2"), "wb") as f:
+            f.write(b"someone else's demo")
+        pl = sr.DemoPlacer(self.st, self.store, self.game)
+        with self.assertRaises(self.suite.SuiteError):
+            pl.place("kpb_a.dm2")
+        with self.assertRaises(self.suite.SuiteError):
+            pl.place("kpb_missing.dm2")
+
+
 if __name__ == "__main__":
     unittest.main()

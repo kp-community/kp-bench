@@ -36,6 +36,28 @@ def find_wrap(name, override=None):
     raise SystemExit("%s not found (looked in %s). Build it with wrap\\build.cmd or download a release." % (name, cands))
 
 
+# The engine keeps at most 50 words of its command line (the program name included); with more, some builds crash.
+MAX_ARGV = 50
+RUN_CFG = "kpbench_run.cfg"      # the run's fixed console commands, placed in main/ for the session (keeps the command line short)
+BASE_CFG = "kpbench_base.cfg"    # the same without the swap interval toggles, for the baseline runs (the install's own settings)
+
+
+def run_cfg_text(swap):
+    """swap: the gl_swapinterval value asked for, or None. It is changed twice after start-up, or the renderer may not
+    apply it; the cvarlist between the markers records the effective settings."""
+    lines = ["set timedemo 1"]                       # here, not on the command line: it only has to be set before +map
+    if swap is not None:
+        lines += ["gl_swapinterval %s" % ("1" if swap == "0" else "0"), "gl_swapinterval %s" % swap]
+    lines += ["echo " + cvars.BEGIN, "cvarlist", "echo " + cvars.END]
+    return "".join(line + "\n" for line in lines)
+
+
+def check_argv(args):
+    if len(args) + 1 > MAX_ARGV:
+        raise InstallError("the game's command line would have %d words; the engine takes %d. Use fewer --set settings "
+                           "(or put them in the install's own config)" % (len(args) + 1, MAX_ARGV))
+
+
 KINDS = {"warmup": "warm-up", "clean": "timing", "capture": "pictures, held at %d fps" % PACE}
 
 
@@ -43,9 +65,12 @@ def log(msg):
     print(msg, flush=True)
 
 
-def plan_runs(n, capturing):
+def plan_runs(n, capturing, pictures_only=False):
     """Warm-up runs (not counted: the first runs are slow), then A, B, B, A, A, B... so that neither side always goes first.
-    The timing runs first, then the picture runs, which are held at a fixed frame rate."""
+    The timing runs first, then the picture runs, which are held at a fixed frame rate. pictures_only (the suite's
+    bake and run): the picture runs alone, no warm-up and no timing."""
+    if pictures_only:
+        return [(side, i, "capture") for i in range(1, n + 1) for side in ("AB" if i % 2 else "BA")]
     runs = [(side, i, "warmup") for i in (1, 2) for side in "AB"]
     for kind in ("clean", "capture") if capturing else ("clean",):
         for i in range(1, n + 1):
@@ -129,11 +154,20 @@ def run_session(a):
                     inst.add_file(os.path.join(inst.root, "ref_gl.dll"), "kpbench_real.dll")
                 meta["sides"][k] = {"path": os.path.basename(s["path"]), "mode": s["mode"] if capturing else "none",
                                     "hashes": inst.hashes()}
+                swap = [v for n, v in settings if n == "gl_swapinterval"]
+                for name, text in ((RUN_CFG, run_cfg_text(swap[-1] if swap else None)), (BASE_CFG, run_cfg_text(None))):
+                    if "main/" + name not in inst.created:
+                        tmp = os.path.join(out, name)
+                        with open(tmp, "w", encoding="ascii", newline="") as f:
+                            f.write(text)
+                        inst.add_file(tmp, "main/" + name)
+                        os.remove(tmp)
             if capturing and frames is None:
                 frames = probe_frames(sides["A"], demo, extra, a, out)
                 meta["frames"] = frames
             meta["probe_ok"] = True
-            if settings:
+            pictures_only = bool(getattr(a, "pictures_only", False))
+            if settings and not pictures_only:
                 for k in "AB":
                     rec = one_run(sides[k], k, 0, "baseline", demo, [], None, a, out, wrappers)
                     meta["runs"].append(rec)
@@ -141,7 +175,7 @@ def run_session(a):
                         meta["baseline"][k] = rec.pop("cvars", {})
                     log("%s baseline run (the install's own settings): %s" % (k, "ok" if rec["ok"] else "FAILED: " + rec["error"]))
                 save_meta(out, meta)
-            plan = plan_runs(a.runs, capturing)
+            plan = plan_runs(a.runs, capturing, pictures_only)
             for num, (side, idx, kind) in enumerate(plan, 1):
                 rec = one_run(sides[side], side, idx, kind, demo, extra, frames, a, out, wrappers)
                 meta["runs"].append(rec)
@@ -206,7 +240,7 @@ def one_run(side, label, idx, kind, demo, extra, frames, a, out, wrappers):
     if shotdir:
         os.makedirs(shotdir, exist_ok=True)
     inst.reset_run_state()
-    args = ["+set", "logfile", "2", "+set", "timedemo", "1"] + extra
+    args = ["+set", "logfile", "2"] + extra
     env = dict(os.environ)
     grabber = None
     if mode != "gl" and not own_gl_driver(inst.root):
@@ -224,10 +258,8 @@ def one_run(side, label, idx, kind, demo, extra, frames, a, out, wrappers):
         grabber = WindowGrabber(shotdir, set(frames), a.window_interval)
     if mode != "ref":
         inst.set_renderer(None)
-    swap = [extra[i + 2] for i in range(0, len(extra), 3) if extra[i + 1] == "gl_swapinterval"]
-    if swap:                                          # changed twice after start-up, or the renderer may not apply it
-        args += ["+gl_swapinterval", "1" if swap[-1] == "0" else "0", "+gl_swapinterval", swap[-1]]
-    args += ["+echo", cvars.BEGIN, "+cvarlist", "+echo", cvars.END, "+map", demo]
+    args += ["+exec", RUN_CFG if extra else BASE_CFG, "+map", demo]   # swap interval toggles and the cvarlist markers
+    check_argv(args)
     log_path = os.path.join(inst.root, "main", "qconsole.log")
     try:
         result, err, text = procs.play_demo(inst.root, args, env, a.timeout, log_path,
