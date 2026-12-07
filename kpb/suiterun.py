@@ -10,6 +10,7 @@ A check writes <out>/<profile>/<id>/ (the new build's capture session), diff pic
 The references hold pictures of the game: keep the store out of any repository.
 """
 import argparse
+import concurrent.futures
 import html
 import json
 import os
@@ -279,56 +280,80 @@ def check_capture(meta, out, profile):
 
 # ---------------------------------------------------------------- run (check a new build)
 
-def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl"):
+def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl", jobs=None):
+    """Capture every scenario back to back; the comparisons run meanwhile in worker processes (`jobs` of them, default:
+    the CPU count less two), one job per frame. The summary is saved whenever a scenario's last frame comes back."""
     game = os.path.abspath(game)
     out = os.path.abspath(out)
     if os.path.exists(os.path.join(out, "summary.json")):
         raise suite.SuiteError("%s already holds a result: choose another --out" % out)
     names = profiles.split(",") if profiles else list(st["profiles"])
+    for name in names:
+        if name not in st["profiles"]:
+            raise suite.SuiteError("no profile %r" % name)
     summary = {"suite": st["suite"], "suite_version": st["version"], "tool_version": __version__,
                "install": install_hashes(game), "install_path": game, "date": time.strftime("%Y-%m-%d %H:%M:%S"),
                "profiles": {}}
+    jobs = jobs or max(1, (os.cpu_count() or 2) - 2)
     placer = DemoPlacer(st, store, game)
-    try:
-        for name in names:
-            if name not in st["profiles"]:
-                raise suite.SuiteError("no profile %r" % name)
-            p = st["profiles"][name]
-            base = os.path.join(suite_dir(store, st), "refs", p["against"], name)
-            bake_rec = load_json(os.path.join(base, "bake.json"))
-            if not bake_rec:
-                raise suite.SuiteError("profile %s: no baked reference %r (run `suite bake` first)" % (name, p["against"]))
-            settings = suite.capture_settings(st, name, True)
-            prof = {"against": p["against"], "reference_install": bake_rec.get("install"), "settings": settings,
-                    "scenarios": {}}
-            summary["profiles"][name] = prof
-            for sc in selected(st, only):
-                ref_sc = bake_rec["scenarios"].get(sc["id"])
-                row = {"demo": sc["demo"], "frames": []}
-                prof["scenarios"][sc["id"]] = row
-                if not ref_sc or not ref_sc.get("ok"):
-                    row["error"] = "no usable reference for this scenario"
-                    continue
-                demo_hash = placer.place(sc["demo"])
-                if demo_hash != ref_sc["demo_sha256"]:
-                    row["error"] = "the reference was baked from another version of %s: bake again" % sc["demo"]
-                    continue
-                sout = os.path.join(out, name, sc["id"])
-                log("== %s vs %s: %s" % (name, p["against"], sc["id"]))
-                rc, meta = capture(game, sc["demo"], sc, settings, sout, runs, capture_mode)
-                if rc:
-                    row["error"] = "capture failed (exit %d)" % rc
-                ref_dir = os.path.join(base, sc["id"])
-                ref_meta = load_json(os.path.join(ref_dir, "meta.json"), {})
-                row["frames"] = compare_scenario(ref_dir, ref_meta, sout, meta, ref_sc["frames"],
-                                                 os.path.join(out, name, sc["id"], "diff"))
-                row["verdict"] = worst([f["verdict"] for f in row["frames"]])
-                save_json(os.path.join(out, "summary.json"), summary)
-    finally:
-        placer.remove()
+    pending = []                          # (label, row, [future per frame])
+    with concurrent.futures.ProcessPoolExecutor(max_workers=jobs) as pool:
+        try:
+            for name in names:
+                p = st["profiles"][name]
+                base = os.path.join(suite_dir(store, st), "refs", p["against"], name)
+                bake_rec = load_json(os.path.join(base, "bake.json"))
+                if not bake_rec:
+                    raise suite.SuiteError("profile %s: no baked reference %r (run `suite bake` first)" % (name, p["against"]))
+                settings = suite.capture_settings(st, name, True)
+                prof = {"against": p["against"], "reference_install": bake_rec.get("install"), "settings": settings,
+                        "scenarios": {}}
+                summary["profiles"][name] = prof
+                for sc in selected(st, only):
+                    ref_sc = bake_rec["scenarios"].get(sc["id"])
+                    row = {"demo": sc["demo"], "frames": []}
+                    prof["scenarios"][sc["id"]] = row
+                    if not ref_sc or not ref_sc.get("ok"):
+                        row["error"] = "no usable reference for this scenario"
+                        continue
+                    demo_hash = placer.place(sc["demo"])
+                    if demo_hash != ref_sc["demo_sha256"]:
+                        row["error"] = "the reference was baked from another version of %s: bake again" % sc["demo"]
+                        continue
+                    sout = os.path.join(out, name, sc["id"])
+                    log("== %s vs %s: %s" % (name, p["against"], sc["id"]))
+                    rc, meta = capture(game, sc["demo"], sc, settings, sout, runs, capture_mode)
+                    if rc:
+                        row["error"] = "capture failed (exit %d)" % rc
+                    ref_dir = os.path.join(base, sc["id"])
+                    ref_meta = load_json(os.path.join(ref_dir, "meta.json"), {})
+                    diff_dir = os.path.join(out, name, sc["id"], "diff")
+                    futs = [pool.submit(compare_one, ref_dir, ref_meta, sout, meta, f, diff_dir) for f in ref_sc["frames"]]
+                    pending.append(("%s %s" % (name, sc["id"]), row, futs))
+                    pending = collect(pending, summary, out, wait=False)
+        finally:
+            placer.remove()
+        if pending:
+            log("captures done; waiting for %d scenario comparisons" % len(pending))
+        collect(pending, summary, out, wait=True)
     save_json(os.path.join(out, "summary.json"), summary)
     write_html(out, summary)
     return summary
+
+
+def collect(pending, summary, out, wait):
+    """Fills in the scenarios whose frames have all been compared (all of them with wait) and saves the summary.
+    Returns the ones still running."""
+    left = []
+    for label, row, futs in pending:
+        if not wait and not all(f.done() for f in futs):
+            left.append((label, row, futs))
+            continue
+        row["frames"] = [f.result() for f in futs]
+        row["verdict"] = worst([f["verdict"] for f in row["frames"]])
+        log("   %s: %s" % (label, row["verdict"]))
+        save_json(os.path.join(out, "summary.json"), summary)
+    return left
 
 
 ORDER = ["DIFFERENT", "MISSING", "UNALIGNED", "UNCLEAR", "TINY", "SAME"]
@@ -340,21 +365,20 @@ def worst(verdicts):
     return min(verdicts, key=lambda v: ORDER.index(v) if v in ORDER else 0)
 
 
-def compare_scenario(ref_dir, ref_meta, new_dir, new_meta, frames, diff_dir):
-    rows = []
-    for f in frames:
-        ref_imgs = shot_images(ref_dir, ref_meta, f)
-        new_imgs = shot_images(new_dir, new_meta, f)
-        rec = compare.compare_frame(ref_imgs, new_imgs)
-        rec["frame"] = f
-        rec["time"] = round((f - 1) / suite.DEMO_RATE, 3)
-        if rec["verdict"] in ("DIFFERENT", "TINY") and ref_imgs and new_imgs and "note" not in rec:
-            os.makedirs(diff_dir, exist_ok=True)
-            p = os.path.join(diff_dir, "diff_%d.png" % f)
-            imageio.write_png(p, compare.diff_image(ref_imgs[0], new_imgs[0]))
-            rec["diff"] = os.path.relpath(p, os.path.dirname(os.path.dirname(os.path.dirname(diff_dir))))
-        rows.append(rec)
-    return rows
+def compare_one(ref_dir, ref_meta, new_dir, new_meta, f, diff_dir):
+    """One frame's comparison record (runs in a worker process during `suite run`)."""
+    ref_imgs = shot_images(ref_dir, ref_meta, f)
+    new_imgs = shot_images(new_dir, new_meta, f)
+    rec = compare.compare_frame(ref_imgs, new_imgs)
+    rec["frame"] = f
+    rec["time"] = round((f - 1) / suite.DEMO_RATE, 3)
+    if rec["verdict"] in ("DIFFERENT", "TINY") and ref_imgs and new_imgs and "note" not in rec:
+        os.makedirs(diff_dir, exist_ok=True)
+        p = os.path.join(diff_dir, "diff_%d.png" % f)
+        with open(p, "wb") as fh:
+            fh.write(imageio.png_bytes(compare.diff_image(ref_imgs[0], new_imgs[0]), level=1))
+        rec["diff"] = os.path.relpath(p, os.path.dirname(os.path.dirname(os.path.dirname(diff_dir))))
+    return rec
 
 
 def headline(summary):

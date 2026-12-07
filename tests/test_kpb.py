@@ -131,6 +131,24 @@ class NoiseFloor(unittest.TestCase):
         self.assertEqual(compare.pair_metrics(a, a)["gross_frac"], 0.0)
 
 
+class NumpyPath(unittest.TestCase):
+    """The numpy path and the standard-library path give the same numbers and the same diff picture."""
+
+    @unittest.skipIf(compare._np is None, "numpy is not installed")
+    def test_same_results(self):
+        import random
+        rnd = random.Random(7)
+        a = Image(13, 11, bytes(rnd.randrange(256) for _ in range(13 * 11 * 3)))
+        b = Image(13, 11, bytes(min(255, v + rnd.choice((0, 0, 1, 40))) for v in a.rgb))
+        fast = (compare.pair_metrics(a, b), compare.pair_metrics(a, b, tol=1), compare.diff_image(a, b))
+        saved, compare._np = compare._np, None
+        try:
+            slow = (compare.pair_metrics(a, b), compare.pair_metrics(a, b, tol=1), compare.diff_image(a, b))
+        finally:
+            compare._np = saved
+        self.assertEqual(fast, slow)
+
+
 class Cvars(unittest.TestCase):
     LIST = "\n".join(["noise", "KPB_CVARS_BEGIN", '*    gl_mode "3"', ' U   name "Player One"', '     s_volume "0.7"',
                       '*    gl_tex_clarity "1.4"', "4 cvars", "KPB_CVARS_END", 'x "y"'])

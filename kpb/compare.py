@@ -29,6 +29,11 @@ import itertools
 
 from .imageio import Image
 
+try:
+    import numpy as _np
+except ImportError:            # the standard-library path below gives the same numbers, slowly
+    _np = None
+
 K_DEFAULT = 2.0
 MAD_FLOOR_DEFAULT = 0.05
 CHANGED_FLOOR_DEFAULT = 0.001
@@ -45,6 +50,13 @@ def pair_metrics(a, b, tol=0):
     npix = a.w * a.h
     if a.rgb == b.rgb:
         return {"pixels": npix, "changed": 0, "changed_frac": 0.0, "gross_frac": 0.0, "mad": 0.0, "max": 0}
+    if _np is not None:
+        d = _absdiff(a, b)
+        m = _pixel_max(d)
+        changed = int(_np.count_nonzero(m > tol))
+        return {"pixels": npix, "changed": changed, "changed_frac": changed / npix,
+                "gross_frac": int(_np.count_nonzero(m > GROSS_LEVEL)) / npix,
+                "mad": int(d.sum(dtype=_np.int64)) / (3.0 * npix), "max": int(m.max())}
     d = [abs(x - y) for x, y in zip(a.rgb, b.rgb)]
     total = sum(d)
     mx = max(d)
@@ -60,6 +72,11 @@ def diff_image(a, b, gain=8):
     out = bytearray(len(a.rgb))
     if a.rgb == b.rgb:
         return Image(a.w, a.h, bytes(out))
+    if _np is not None:
+        d = _absdiff(a, b)
+        o = _np.minimum(255, 64 + d.astype(_np.uint32) * gain).astype(_np.uint8).reshape(-1, 3)
+        o[_pixel_max(d) == 0] = 0
+        return Image(a.w, a.h, o.tobytes())
     d = [abs(x - y) for x, y in zip(a.rgb, b.rgb)]
     for c in range(3):
         out[c::3] = bytes(min(255, 64 + v * gain) for v in d[c::3])
@@ -67,6 +84,18 @@ def diff_image(a, b, gain=8):
         if not (p or q or r):
             out[3 * i:3 * i + 3] = b"\0\0\0"
     return Image(a.w, a.h, bytes(out))
+
+
+def _absdiff(a, b):
+    """|a - b| per channel as a flat uint8 array (numpy path)."""
+    x = _np.frombuffer(a.rgb, _np.uint8)
+    y = _np.frombuffer(b.rgb, _np.uint8)
+    return _np.maximum(x, y) - _np.minimum(x, y)
+
+
+def _pixel_max(d):
+    """The largest channel difference of each pixel (numpy path)."""
+    return _np.maximum(_np.maximum(d[0::3], d[1::3]), d[2::3])
 
 
 def judge(cross_mad, cross_changed, noise_mad, noise_changed, k=K_DEFAULT, mad_floor=MAD_FLOOR_DEFAULT,

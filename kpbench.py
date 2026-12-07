@@ -10,7 +10,7 @@
   kpbench.py suite  bake SUITE.yaml --game DIR --store DIR --ref NAME --profile P
   kpbench.py suite  run SUITE.yaml --game NEW --store DIR --out DIR
 
-Standard library only (Python 3.10+). Windows.
+Standard library only (Python 3.10+). Windows. If numpy is installed the picture comparison uses it (much faster, same numbers).
 """
 import argparse
 import glob
@@ -103,6 +103,8 @@ def main(argv=None):
     uu.add_argument("--only", help="comma-separated scenario ids")
     uu.add_argument("--runs", type=int, default=1, help="sessions per scenario (default 1: two pictures per frame)")
     uu.add_argument("--capture", choices=session.MODES, default="gl")
+    uu.add_argument("--jobs", type=int, help="comparison worker processes, run while the next scenario captures "
+                                             "(default: CPU count less two)")
 
     a = ap.parse_args(argv)
     if a.cmd == "suite":
@@ -181,7 +183,7 @@ def cmd_suite_game(a, st):
         elif a.suite_cmd == "bake":
             failed = suiterun.bake(st, a.game, a.store, a.ref, a.profile, a.only, a.runs, a.force, a.capture)
         else:
-            summary = suiterun.run(st, a.game, a.store, a.out, a.profiles, a.only, a.runs, a.capture)
+            summary = suiterun.run(st, a.game, a.store, a.out, a.profiles, a.only, a.runs, a.capture, a.jobs)
             for line in suiterun.headline(summary):
                 print(line)
             print("report: " + os.path.join(os.path.abspath(a.out), "summary.html"))
