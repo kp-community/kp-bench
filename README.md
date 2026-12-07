@@ -12,7 +12,8 @@ demos or screenshots are included.
 
 ## What you need
 
-* Windows, and [Python](https://www.python.org/downloads/) 3.10 or newer. Nothing else has to be installed.
+* Windows, and [Python](https://www.python.org/downloads/) 3.10 or newer. Nothing else has to be installed, but with
+  [numpy](https://numpy.org) (`python -m pip install numpy`) the picture comparison is much faster, with the same results.
 * kp-bench from the Releases page, unzipped. (From a source checkout, first run `wrap\build.cmd`; it needs the Visual Studio
   C++ x86 tools.)
 * Two Kingpin 1.21 folders to compare, called **A** and **B**. Use copies outside `Program Files`, because kp-bench must be
@@ -37,7 +38,8 @@ python kpbench.py run --a C:\Games\KingpinA --b C:\Games\KingpinB --demo mydemo.
 ```
 
 Close Kingpin first. Game windows will open and close by themselves; leave the PC alone meanwhile. The speed test takes a few
-minutes. The pictures add six more plays of the demo at 60 frames per second, plus some minutes to compare them.
+minutes. The pictures add six more plays of the demo at 60 frames per second, plus the time to compare them (seconds with
+numpy, minutes without it at large picture sizes).
 
 The result is printed at the end. Open `report.html` in the `--out` folder for the details. Both installs are put back as they
 were. Every test needs a new `--out` folder.
@@ -105,6 +107,31 @@ Anything else comes from each install's own configuration, so check **Effective 
 that differ between A and B, and flags the ones you asked for that a side does not know or did not take. It shows what the game
 reports; the graphics driver can still override it. An install's `autoexec.cfg` wins over your settings.
 
+## Suites: is a new build faithful to the original?
+
+A suite is a list of short scripted scenes (fire each weapon at a wall, stand in a map, set off an explosion) in a YAML file;
+`suites/standard.yaml` is the one that comes with kp-bench. The scenes are recorded once as demos on an unmodified game, their
+pictures are captured once from one or more reference installs (*baked*), and every new build is then played through the same
+demos and compared with those pictures. A *profile* names the picture size, the settings each side uses and which reference it
+is compared with: the standard suite has `retail` (1600x1200, the stock game) and `4k` (3840x2160, against a patched game
+that can draw that size).
+
+```
+python kpbench.py suite record suites\standard.yaml --game C:\Games\KingpinRetail --store C:\kpb-store
+python kpbench.py suite bake   suites\standard.yaml --game C:\Games\KingpinRetail --store C:\kpb-store --ref retail --profile retail
+python kpbench.py suite run    suites\standard.yaml --game C:\Games\KingpinNew --store C:\kpb-store --out C:\kpb-results\today
+```
+
+`record` and `bake` are done once; `run` is the everyday check. The store holds the demos and the reference pictures, each
+pinned by its SHA-256, so a reference cannot silently be compared with a different demo. `run` writes `summary.html` with every
+scene's verdict per frame (the same verdicts as above) and the difference pictures. It captures the scenes back to back and
+compares the pictures in the background meanwhile, in worker processes (`--jobs N`, default: the number of processors less
+two). The new build is captured with the settings in the suite's `classic_look` (extras off), so any difference from a
+reference is something to look at; settings an install does not know are ignored. `suite check FILE` lists a suite's scenes;
+`--only id,id` limits any of these commands to some scenes, and `run --profiles name` to some profiles.
+
+The store contains pictures and demos of the game: keep it to yourself and out of any repository.
+
 ## Commands
 
 | Command | What it does |
@@ -113,6 +140,7 @@ reports; the graphics driver can still override it. An install's `autoexec.cfg` 
 | `kpbench.py report OUTDIR` | rebuild the report (thresholds can be changed) |
 | `kpbench.py diff DIR_A DIR_B [--out DIR]` | compare two folders of `kpshot_N.tga` pictures |
 | `kpbench.py restore --game DIR [DIR] [--accept]` | put installs back after an interrupted run |
+| `kpbench.py suite check\|record\|bake\|run SUITE.yaml ...` | suites, see above |
 
 | Option of `run` | |
 | --- | --- |
@@ -167,7 +195,7 @@ config, log and saves. Everything is put back afterwards and checked by SHA-256.
 * Demos only. Do not join servers with the capture library: it redirects the game's picture output in memory.
 * An install whose own config selects an OpenGL driver other than `opengl32` is timed with that driver, but its pictures are
   taken with `opengl32.dll`.
-* The picture comparison is plain Python: above about 1024x768 it is slow.
+* Without numpy the picture comparison is plain Python: above about 1024x768 it is slow.
 * Antivirus programs may warn about or remove the capture libraries. `kpshot_opengl32.dll` stands in for the system's
   `opengl32.dll` and `kpshot.dll` for `ref_gl.dll`, which is how DLL hijacking works too, and the release files are not signed.
   They only pass calls on and copy pictures; their source is in `wrap/`, so you can read it and build them yourself with
