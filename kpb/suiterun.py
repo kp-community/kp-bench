@@ -105,6 +105,9 @@ def record(st, game, store, only=None, timeout=180):
         if procs.game_running():
             raise procs.BusyError("Kingpin is running: close it first")
         for sc in selected(st, only):
+            if sc["generated"] and not sc["shots"]:
+                log("%s: game state only (no pictures): played live by bake / run --recorder, nothing to record" % sc["id"])
+                continue
             if not sc["generated"]:
                 src = os.path.join(game, "main", "demos", sc["demo"])
                 if not os.path.isfile(src):
@@ -183,6 +186,28 @@ def gamestate_ref_dir(store, st, ref):
     return os.path.join(suite_dir(store, st), "refs", ref, "gamestate")
 
 
+def saves_dir(logp):
+    """Where a live play's save files are kept: beside its log, as <id>.save/ (absent when the play saved nothing)."""
+    return os.path.splitext(os.path.abspath(logp))[0] + ".save"
+
+
+def compare_with_saves(ref_log, new_log):
+    """The log comparison, with the plays' save files compared too: any save difference makes it DIFFERENT."""
+    res = gamestate_mod.compare(ref_log, new_log)
+    diffs = gamestate_mod.compare_saves(saves_dir(ref_log), saves_dir(new_log))
+    if diffs:
+        res["saves"] = diffs
+        res["detail"] = res.get("detail", []) + ["save files differ: " + "; ".join(diffs[:5])]
+        if res["verdict"] in ("SAME", "TINY"):
+            res["verdict"] = "DIFFERENT"
+    return res
+
+
+def pictured(scenarios):
+    """The scenarios that take pictures (a scene without shots is checked by its game state only)."""
+    return [sc for sc in scenarios if sc["shots"]]
+
+
 def live_scenarios(st, only, profiles=None):
     """The scenarios with a script to play live (fixed demos have none), in suite order; with profiles, the union of
     what `only` selects for each."""
@@ -229,19 +254,35 @@ class Recorded:
         return self
 
     def play(self, st, sc, logp, timeout=180):
-        """One live play of scenario sc's script: the log goes to logp, the demo it records beside it. '' or the error."""
+        """One live play of scenario sc's script: the log goes to logp, the demo it records beside it, and the save
+        files the play wrote or changed to saves_dir(logp). '' or the error."""
         d = os.path.dirname(os.path.abspath(logp))
         os.makedirs(d, exist_ok=True)
         for p in (logp, os.path.join(d, sc["demo"])):
             if os.path.exists(p):
                 os.remove(p)
+        sdir = saves_dir(logp)
+        if os.path.isdir(sdir):
+            shutil.rmtree(sdir)
         env = {k: v for k, v in os.environ.items() if not k.startswith("KPV_")}   # no bot, frame limit or trace dump
         env[RECORDER_LOG_ENV] = os.path.abspath(logp)
         err = record_one(st, sc, self.game, d, timeout, env=env)
+        self.keep_saves(sdir)
         self.inst.reset_run_state()
         if not err and not os.path.isfile(logp):
             err = "the recorder wrote no log (is it a recording game DLL?)"
         return err
+
+    def keep_saves(self, sdir):
+        """Copies the files under main/save that the play wrote or changed (before the install's saves are put back)."""
+        from .install import SAVE, _tree_hashes
+        before = {k[len(SAVE) + 1:]: h for k, h in self.inst.man["snapshot"].items() if k.startswith(SAVE + "/")}
+        root = os.path.join(self.game, *SAVE.split("/"))
+        for rel, h in _tree_hashes(root).items():
+            if before.get(rel) != h:
+                dst = os.path.join(sdir, *rel.split("/"))
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copyfile(os.path.join(root, *rel.split("/")), dst)
 
     def __exit__(self, *exc):
         try:
@@ -283,7 +324,7 @@ def bake_gamestate(st, game, store, ref, recorder, only=None, force=False):
             row = {"date": time.strftime("%Y-%m-%d %H:%M:%S")}
             res = None
             if not err:
-                res = gamestate_mod.compare(first, second)
+                res = compare_with_saves(first, second)
                 row["repeat"] = res["verdict"]
                 if res["verdict"] != "SAME":
                     err = "two plays on the same install differ (%s): %s" % (
@@ -293,8 +334,11 @@ def bake_gamestate(st, game, store, ref, recorder, only=None, force=False):
                 problems.append("%s: %s" % (sc["id"], err))
                 log("   %s: FAILED: %s" % (sc["id"], err))
             else:
-                row.update(ok=True, log_sha256=sha256_file(first), frames=res["frames"])
+                row.update(ok=True, log_sha256=sha256_file(first), frames=res["frames"],
+                           saves=sorted(gamestate_mod.save_files(saves_dir(first))))
                 os.remove(second)
+                if os.path.isdir(saves_dir(second)):
+                    shutil.rmtree(saves_dir(second))
                 log("   %s: recorded; it repeats exactly (%d frames)" % (sc["id"], res["frames"]))
             rec["scenarios"][sc["id"]] = row
             save_json(path, rec)
@@ -334,7 +378,7 @@ def run_gamestate(st, game, store, out, names, only, recorder):
                     if err:
                         row["refs"][r] = {"verdict": "MISSING", "detail": [err]}
                     else:
-                        row["refs"][r] = gamestate_mod.compare(
+                        row["refs"][r] = compare_with_saves(
                             os.path.join(gamestate_ref_dir(store, st, r), sc["id"] + ".log"), logp)
                 if not err:
                     row["log"] = os.path.relpath(logp, out)
@@ -434,7 +478,7 @@ def bake(st, game, store, ref, profile, only=None, runs=2, force=False, capture_
     placer = DemoPlacer(st, store, game)
     problems = []
     try:
-        for sc in selected(st, only):
+        for sc in pictured(selected(st, only)):
             out = os.path.join(base, sc["id"])
             if os.path.exists(os.path.join(out, "meta.json")):
                 if not force:
@@ -506,6 +550,9 @@ def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl
         try:
             for name in names:
                 p = st["profiles"][name]
+                scs = pictured(selected(st, only, name))
+                if not scs:
+                    continue                      # game state scenes only: nothing to capture for this profile
                 base = os.path.join(suite_dir(store, st), "refs", p["against"], name)
                 bake_rec = load_json(os.path.join(base, "bake.json"))
                 if not bake_rec:
@@ -516,7 +563,7 @@ def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl
                 prof = {"against": p["against"], "reference_install": bake_rec.get("install"), "settings": settings,
                         "scenarios": {}}
                 summary["profiles"][name] = prof
-                for sc in selected(st, only, name):
+                for sc in scs:
                     ref_sc = bake_rec["scenarios"].get(sc["id"])
                     row = {"demo": sc["demo"], "frames": []}
                     prof["scenarios"][sc["id"]] = row
@@ -607,7 +654,7 @@ def accept(st, game, store, profile, only, reason, frames=None, capture_mode="gl
     placer = DemoPlacer(st, store, game)
     done = {}
     try:
-        for sc in selected(st, only, profile):
+        for sc in pictured(selected(st, only, profile)):
             ref_sc = bake_rec["scenarios"].get(sc["id"])
             if not ref_sc or not ref_sc.get("ok"):
                 raise suite.SuiteError("%s: no usable reference" % sc["id"])

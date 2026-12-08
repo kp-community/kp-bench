@@ -16,14 +16,45 @@ Verdicts, as for pictures:
              last-bit difference that never reaches what the game does)
   DIFFERENT  the game state or its events differ: the first such frame is reported, with what differs
   MISSING    a log is missing or holds no frames
+
+Save files a play wrote (kept beside its log) are compared byte for byte (compare_saves), except the first 32 bytes of
+server.ssv: the save's title, which holds the date and time it was made.
 """
 import os
-
 import sys
 
 CATEGORIES = ("state", "events", "raw", "traces", "msg")
 SERIOUS = ("state", "events")
 TAIL_FRAMES = 30        # logs that end further apart than this (3 s of server frames) mean a game stopped early
+SAVE_TITLE = {"server.ssv": 32}     # leading bytes of a save file that hold the date and time, not game state
+
+
+def save_files(d):
+    """{relative path: bytes} of the save files under d (empty when there are none)."""
+    out = {}
+    if d and os.path.isdir(d):
+        for dp, _dn, fn in os.walk(d):
+            for n in fn:
+                p = os.path.join(dp, n)
+                with open(p, "rb") as f:
+                    out[os.path.relpath(p, d).replace("\\", "/")] = f.read()
+    return out
+
+
+def compare_saves(ref_dir, new_dir):
+    """[what differs] between the save files of two plays (empty: the same, or neither play saved)."""
+    a, b = save_files(ref_dir), save_files(new_dir)
+    out = []
+    for rel in sorted(set(a) | set(b)):
+        if rel not in a or rel not in b:
+            out.append("%s only in the %s" % (rel, "new play" if rel not in a else "reference"))
+            continue
+        skip = SAVE_TITLE.get(os.path.basename(rel).lower(), 0)
+        x, y = a[rel][skip:], b[rel][skip:]
+        if x != y:
+            at = next((i for i in range(min(len(x), len(y))) if x[i] != y[i]), min(len(x), len(y)))
+            out.append("%s differs at byte %d (%d vs %d bytes)" % (rel, at + skip, len(a[rel]), len(b[rel])))
+    return out
 
 
 def parse(path):

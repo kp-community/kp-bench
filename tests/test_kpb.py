@@ -480,6 +480,38 @@ class Suite(unittest.TestCase):
             if sc["generated"]:
                 suite.record_script(st, sc["id"])
 
+    def test_game_state_scenes(self):
+        from kpb import suite
+        doc = self.DOC + ("  - {id: c_x, start: s, setup: [], do: [spawn cast_punk, look -15 in 0.5, look 30 in 1, hold 2]}\n"
+                          "  - {id: d_x, start: s, setup: [give Pistol], do: [hold 1]}\n")
+        st = self.load(doc)
+        c, d = st["scenarios"][3], st["scenarios"][4]
+        self.assertIsNone(c["shots"], "no shots: a game state scene")
+        self.assertEqual(c["length"], 3.5)
+        cmds = suite.record_script(st, "c_x").splitlines()
+        self.assertNotIn("give all", cmds, "setup: [] replaces the suite's weapon_setup")
+        self.assertIn("+lookup", cmds)
+        self.assertIn("set cl_pitchspeed 30", cmds)
+        self.assertIn("+lookdown", cmds)
+        dc = suite.record_script(st, "d_x").splitlines()
+        self.assertIn("give Pistol", dc)
+        self.assertNotIn("give all", dc)
+        self.assertIn("give all", suite.record_script(st, "w_x").splitlines(), "scenes without setup keep weapon_setup")
+        self.assertIn("none (game state only)", "\n".join(suite.describe(st)))
+        with self.assertRaises(suite.SuiteError):
+            self.load(self.DOC + "  - {id: e_x, start: s, setup: give all, do: [hold 1]}\n")
+        with self.assertRaises(suite.SuiteError):
+            self.load(self.DOC + "  - {id: e_x, start: s, do: [look 10 0.5]}\n")
+
+    def test_gamestate_suite_loads(self):
+        from kpb import suite
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        st = suite.load(os.path.join(here, "suites", "gamestate.yaml"))
+        self.assertTrue(st["scenarios"])
+        for sc in st["scenarios"]:
+            self.assertIsNone(sc["shots"])
+            suite.record_script(st, sc["id"])
+
     def test_frame_for(self):
         from kpb import suite
         self.assertEqual(suite.frame_for(0), 1)
@@ -523,9 +555,16 @@ class SuiteRun(unittest.TestCase):
         self.one_side = []
         self.orig_capture = suiterun.capture
         suiterun.capture = self.fake_capture
+        # the tests never take the machine's real lock nor look for a running game: a benchmark may be running meanwhile
+        from kpb import procs
+        self.procs = procs
+        self.orig_lock, self.orig_running = procs.LOCK_PATH, procs.game_running
+        procs.LOCK_PATH = os.path.join(t, "kpbench.lock")
+        procs.game_running = lambda: False
 
     def tearDown(self):
         self.run_mod.capture = self.orig_capture
+        self.procs.LOCK_PATH, self.procs.game_running = self.orig_lock, self.orig_running
         self.tmp.cleanup()
 
     def fake_capture(self, game, demo, sc, settings, out, runs, capture_mode="gl", timeout=300, one_side=False):
@@ -764,6 +803,49 @@ class SuiteRun(unittest.TestCase):
         summary = sr.run(self.st, self.game, self.store, os.path.join(self.tmp.name, "o"), only="a", recorder=rec)
         self.assertEqual(summary["gamestate"]["scenarios"]["a"]["verdict"], "MISSING")
 
+    def test_saves_are_kept_and_compared(self):
+        sr = self.run_mod
+        save = os.path.join(self.game, "main", "save")
+        title = [b"10:01 01/01 sy1".ljust(32, b"\0")]
+        body = {"a": b"game state"}
+
+        def writes_a_save(sid):
+            os.makedirs(os.path.join(save, "kpbgs"), exist_ok=True)
+            with open(os.path.join(save, "kpbgs", "server.ssv"), "wb") as f:
+                f.write(title[0] + b"sy1 map")
+            with open(os.path.join(save, "kpbgs", "game.ssv"), "wb") as f:
+                f.write(body["a"])
+            return gs_log(3)
+
+        rec, plays = self.recorder_setup([writes_a_save])
+        self.assertEqual(sr.bake(self.st, self.game, self.store, "retail", "small", only="a", recorder=rec), [])
+        gdir = sr.gamestate_ref_dir(self.store, self.st, "retail")
+        self.assertTrue(os.path.isfile(os.path.join(gdir, "a.save", "kpbgs", "game.ssv")))
+        self.assertFalse(os.path.exists(os.path.join(gdir, "repeat", "a.save")))
+        self.assertFalse(os.path.exists(save), "the install's saves are put back (it had none)")
+        title[0] = b"10:02 01/01 sy1".ljust(32, b"\0")             # another time in the title only: still the same
+        out = os.path.join(self.tmp.name, "o1")
+        summary = sr.run(self.st, self.game, self.store, out, only="a", recorder=rec)
+        self.assertEqual(summary["gamestate"]["scenarios"]["a"]["verdict"], "SAME")
+        body["a"] = b"game stat3"                                   # the game's own save file differs
+        summary = sr.run(self.st, self.game, self.store, os.path.join(self.tmp.name, "o2"), only="a", recorder=rec)
+        row = summary["gamestate"]["scenarios"]["a"]
+        self.assertEqual(row["verdict"], "DIFFERENT")
+        self.assertIn("kpbgs/game.ssv differs at byte 9", row["refs"]["retail"]["saves"][0])
+
+    def test_game_state_scenes_take_no_pictures(self):
+        sr = self.run_mod
+        st = self.suite.check(yamlmini_loads(self.DOC.replace("groups:", "  - {id: g, start: s, setup: [], do: [hold 1]}\ngroups:")))
+        rec, plays = self.recorder_setup([lambda sid: gs_log(3)])
+        self.assertEqual(sr.bake(st, self.game, self.store, "retail", "small", only="g", recorder=rec), [])
+        self.assertEqual(self.calls, [], "no picture capture for a scene without shots")
+        self.assertEqual(plays, ["g", "g"])
+        summary = sr.run(st, self.game, self.store, os.path.join(self.tmp.name, "o"), only="g", recorder=rec)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(summary["profiles"], {})
+        self.assertEqual(summary["gamestate"]["scenarios"]["g"]["verdict"], "SAME")
+        self.assertEqual(sr.record(st, self.game, self.store, only="g"), [], "nothing to record for it")
+
     def test_run_needs_the_same_recorder(self):
         sr = self.run_mod
         rec, plays = self.recorder_setup([lambda sid: gs_log(3)])
@@ -774,6 +856,11 @@ class SuiteRun(unittest.TestCase):
         row = summary["gamestate"]["scenarios"]["a"]
         self.assertEqual(row["verdict"], "MISSING")
         self.assertIn("another recorder", row["refs"]["retail"]["detail"][0])
+
+
+def yamlmini_loads(text):
+    from kpb import yamlmini
+    return yamlmini.loads(text)
 
 
 def gs_log(frames, change_at=None, raw_at=None, event_at=None):
