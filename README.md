@@ -157,8 +157,7 @@ no script and get no game state verdict.
 
 kp-bench does not provide the recording DLL. It copies the install's `main\gamex86.dll` beside it as `gamex86_real.dll` (the
 recorder loads that), puts the recorder in its place, tells it where to write through the `KPV_OUT` environment variable, and
-puts the install back afterwards. `suite gamestate SUITE.yaml --game DIR --store DIR --name NAME --recorder DLL` records the
-logs alone, for comparing by hand.
+puts the install back afterwards. Two logs can also be compared by hand: `python -m kpb.gamestate REF.log NEW.log`.
 
 The store contains pictures and demos of the game: keep it to yourself and out of any repository.
 
@@ -170,7 +169,7 @@ The store contains pictures and demos of the game: keep it to yourself and out o
 | `kpbench.py report OUTDIR` | rebuild the report (thresholds can be changed) |
 | `kpbench.py diff DIR_A DIR_B [--out DIR]` | compare two folders of `kpshot_N.tga` pictures |
 | `kpbench.py restore --game DIR [DIR] [--accept]` | put installs back after an interrupted run |
-| `kpbench.py suite check\|record\|gamestate\|bake\|run SUITE.yaml ...` | suites, see above |
+| `kpbench.py suite check\|record\|bake\|run SUITE.yaml ...` | suites, see above |
 
 | Option of `run` | |
 | --- | --- |

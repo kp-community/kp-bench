@@ -3,7 +3,7 @@
 What a session does to an install:
   * adds files (the capture DLLs) and records them in a restore manifest;
   * in `ref` capture mode, replaces ref_gl.dll for the duration of a run;
-  * `suite gamestate` puts a recording game DLL in place of main/gamex86.dll (the original is backed up and also copied
+  * `suite bake` / `run --recorder` put a recording game DLL in place of main/gamex86.dll (the original is backed up and also copied
     beside it as gamex86_real.dll, which the recording DLL loads);
   * backs up the files the game itself rewrites (config.cfg, autoexec.cfg, qconsole.log and the save folder) and puts
     them back after every run.

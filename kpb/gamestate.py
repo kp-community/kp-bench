@@ -1,4 +1,4 @@
-"""Comparing two game state logs written by a recording game DLL (see `suite gamestate` in the README).
+"""Comparing two game state logs written by a recording game DLL (`suite bake` / `run --recorder`, see the README).
 
 The log is text, one record per line, written by the recorder after every server frame:
   E num k=v ...   an entity whose state changed this frame (quantised to what the network carries)
@@ -19,8 +19,11 @@ Verdicts, as for pictures:
 """
 import os
 
+import sys
+
 CATEGORIES = ("state", "events", "raw", "traces", "msg")
 SERIOUS = ("state", "events")
+TAIL_FRAMES = 30        # logs that end further apart than this (3 s of server frames) mean a game stopped early
 
 
 def parse(path):
@@ -139,8 +142,10 @@ def compare(ref_path, new_path, limit=5):
     if not fa or not fb:
         res["detail"].append("a log holds no frames (reference %d, new %d)" % (len(fa), len(fb)))
         return res
-    n = min(len(fa), len(fb))       # the game is stopped when the script ends: the last frame or two may be missing
+    n = min(len(fa), len(fb))       # the game is killed after the script ends: the logs end a few frames apart
     res["frames"] = n
+    if abs(len(fa) - len(fb)) > TAIL_FRAMES:
+        res["detail"].append("the reference has %d frames, the new log %d: one game stopped early" % (len(fa), len(fb)))
     hd = _first_list_diff([h for h in ha if not h.startswith(("KPV", "QUIT", "SHUTDOWN"))],
                           [h for h in hb if not h.startswith(("KPV", "QUIT", "SHUTDOWN"))])
     if hd:
@@ -181,4 +186,31 @@ def compare(ref_path, new_path, limit=5):
     for c in ("raw", "traces", "msg"):
         if c in first and not serious:
             res["detail"].append("%s differ from frame %d (%d frames)" % (c, cats[c]["first"], cats[c]["count"]))
+    if "traces" in first:
+        i = first["traces"]
+        d = _first_list_diff([t.split("|")[0].rstrip() for t in fa[i]["traces"]],
+                             [t.split("|")[0].rstrip() for t in fb[i]["traces"]])
+        if d:
+            res["detail"].append("first trace difference at frame %d, trace %d: %s | %s" % (fa[i]["n"], d[0] + 1, d[1], d[2]))
+        elif not fa[i]["traces"]:
+            res["detail"].append("the traces of frame %d were not listed: have the recorder list them to see which" % fa[i]["n"])
     return res
+
+
+def main(argv=None):
+    """python -m kpb.gamestate REF.log NEW.log: the verdict, what differs from which frame, and the first difference."""
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 2:
+        print("usage: python -m kpb.gamestate REF.log NEW.log", file=sys.stderr)
+        return 2
+    res = compare(argv[0], argv[1])
+    print("%s (%d frames compared)" % (res["verdict"], res["frames"]))
+    for c, v in res["categories"].items():
+        print("  %-7s from frame %s, %d frames" % (c, v["first"], v["count"]))
+    for x in res["detail"]:
+        print(x)
+    return 0 if res["verdict"] in ("SAME", "TINY") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

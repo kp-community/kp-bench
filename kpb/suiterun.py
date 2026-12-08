@@ -8,9 +8,9 @@ Store layout (--store DIR, one folder per suite):
   <store>/<suite>/accepted/<profile>/<id>/      approved differences: the build's own pictures of frames that differ from
                                                  the reference on purpose (meta.json, shots/, approved/diff_N.png against
                                                  the reference); accepted.json lists the frames and the reason
-  <store>/<suite>/gamestate/<name>/<id>.log     `suite gamestate`: the recording game DLL's log of a scenario played on
-                                                 one build, with the demo it recorded and gamestate.json (install and
-                                                 recorder hashes, per-scenario result)
+  <store>/<suite>/refs/<ref>/gamestate/<id>.log  bake --recorder: the reference's game state log of a scenario played live
+                                                 (with the demo it recorded); gamestate.json: install and recorder hashes,
+                                                 per-scenario result
 A check writes <out>/<profile>/<id>/ (the new build's capture session), diff pictures and summary.json / summary.html.
 An accepted frame is compared with the approved picture instead of the reference: KNOWN while it is unchanged.
 
@@ -179,10 +179,6 @@ RECORDER_REAL = "main/gamex86_real.dll"     # where the recording DLL expects th
 RECORDER_LOG_ENV = "KPV_OUT"                # the recording DLL writes its log to the path in this variable
 
 
-def gamestate_dir(store, st, name):
-    return os.path.join(suite_dir(store, st), "gamestate", name)
-
-
 def gamestate_ref_dir(store, st, ref):
     return os.path.join(suite_dir(store, st), "refs", ref, "gamestate")
 
@@ -253,46 +249,6 @@ class Recorded:
         finally:
             self.lock.__exit__(*exc)
         return False
-
-
-def gamestate(st, game, store, name, recorder, only=None, timeout=180, force=False):
-    """Play the scenarios' scripts live on `game` (any build) through a recording game DLL and keep each scenario's log
-    and demo under <store>/<suite>/gamestate/<name>/ (for comparing by hand; `bake` and `run` with --recorder do this
-    as part of the suite)."""
-    rec_env = Recorded(game, recorder)
-    out = gamestate_dir(store, st, name)
-    os.makedirs(out, exist_ok=True)
-    meta_path = os.path.join(out, "gamestate.json")
-    meta = load_json(meta_path, {})
-    todo = live_scenarios(st, only)
-    skipped = [sc["id"] for sc in selected(st, only) if not sc["generated"]]
-    if skipped:
-        log("not recorded (fixed demos, no script to play): %s" % ", ".join(skipped))
-    if not force:
-        have = [sc["id"] for sc in todo if os.path.exists(os.path.join(out, sc["id"] + ".log"))]
-        if have:
-            raise suite.SuiteError("%s already holds %s: use another --name, or --force" % (out, ", ".join(have)))
-    meta.update({"install": rec_env.game, "install_hashes": install_hashes(rec_env.game), "recorder": rec_env.recorder,
-                 "recorder_sha256": rec_env.recorder_sha256, "suite_version": st["version"], "kpbench": __version__})
-    meta.setdefault("scenarios", {})
-    failed = []
-    with rec_env:
-        for sc in todo:
-            logp = os.path.join(out, sc["id"] + ".log")
-            err = rec_env.play(st, sc, logp)
-            rec = {"ok": not err, "map": sc["map"], "length": sc["length"], "date": time.strftime("%Y-%m-%d %H:%M:%S")}
-            if err:
-                rec["error"] = err
-                failed.append("%s: %s" % (sc["id"], err))
-                log("%s: FAILED: %s" % (sc["id"], err))
-            else:
-                rec["log_sha256"] = sha256_file(logp)
-                log("%s: recorded %s (%d bytes)" % (sc["id"], os.path.basename(logp), os.path.getsize(logp)))
-            meta["scenarios"][sc["id"]] = rec
-            save_json(meta_path, meta)
-    failed += ["install not restored: %s" % p for p in rec_env.problems]
-    save_json(meta_path, meta)
-    return failed
 
 
 def bake_gamestate(st, game, store, ref, recorder, only=None, force=False):
