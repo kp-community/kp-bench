@@ -136,14 +136,29 @@ N,N`) and records the reason. Later runs compare those frames with the approved 
 nothing changed (the report shows the reason and links the approved difference), DIFFERENT when the picture changed again.
 Frames that match the reference stay checked against it. Accepting a scenario again without `--frames` replaces its approval.
 
-**Game state recordings.** Pictures show what the client draws; they cannot show whether the game itself ran the same.
-`suite gamestate SUITE.yaml --game DIR --store DIR --name NAME --recorder DLL` plays each scripted scene live on any build (a
-real game on a listen server, the same scripts `record` uses) with a recording game DLL in place of the install's own, and
-keeps each scene's log in `<store>/<suite>/gamestate/NAME/`. kp-bench does not provide the recording DLL: it copies the
-install's `main\gamex86.dll` beside it as `gamex86_real.dll` (the recorder loads that), puts the recorder in its place, tells
-it where to write through the `KPV_OUT` environment variable, and puts the install back afterwards. Record the same build
-twice first: two recordings of one build must be identical before a difference between two builds means anything. Scenes
-that play a fixed demo have no script and are skipped.
+**Game state.** Pictures show what the client draws; they cannot show whether the game itself ran the same, because a demo
+plays back without the game running. Give `bake` and `run` a recording game DLL with `--recorder DLL` and each scripted scene
+is also played live (a real game on a listen server, the same scripts `record` uses) with the recorder in place of the
+install's own game DLL:
+
+```
+python kpbench.py suite bake suites\standard.yaml --game C:\Games\KingpinRetail --store C:\kpb-store --ref retail --profile retail --recorder C:\kpv\gamex86.dll
+python kpbench.py suite run  suites\standard.yaml --game C:\Games\KingpinNew --store C:\kpb-store --out C:\kpb-results\today --recorder C:\kpv\gamex86.dll
+```
+
+`bake` plays each scene twice and keeps its log as the reference only when both plays are identical: a scene that does not
+repeat exactly on one build cannot be compared between two. It is done once per reference (resolution and look settings do
+not touch the game) and kept under `refs/<ref>/gamestate/`; baking another profile of the same reference reuses it. `run`
+plays each scene once on the new build after the pictures are captured, while they are compared, and adds a game state verdict
+per scene: SAME, TINY (only raw float bits or collision traces differ, never the game state or its events: the original
+game's x87 maths against a modern compiler's), DIFFERENT (with the first frame, entity and field that differ) or MISSING. A
+reference recorded with another recorder is not compared: bake it again with the new one. Scenes that play a fixed demo have
+no script and get no game state verdict.
+
+kp-bench does not provide the recording DLL. It copies the install's `main\gamex86.dll` beside it as `gamex86_real.dll` (the
+recorder loads that), puts the recorder in its place, tells it where to write through the `KPV_OUT` environment variable, and
+puts the install back afterwards. `suite gamestate SUITE.yaml --game DIR --store DIR --name NAME --recorder DLL` records the
+logs alone, for comparing by hand.
 
 The store contains pictures and demos of the game: keep it to yourself and out of any repository.
 

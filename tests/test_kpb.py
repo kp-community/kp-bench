@@ -711,6 +711,136 @@ class SuiteRun(unittest.TestCase):
         with self.assertRaises(self.suite.SuiteError):
             pl.place("kpb_missing.dm2")
 
+    def recorder_setup(self, logs):
+        """A game DLL in the install, a recorder file, and record_one replaced by a fake that writes the next log of
+        `logs` (each a function of the scenario id) to KPV_OUT."""
+        sr = self.run_mod
+        with open(os.path.join(self.game, "main", "gamex86.dll"), "wb") as f:
+            f.write(b"game")
+        rec = os.path.join(self.tmp.name, "recorder.dll")
+        with open(rec, "wb") as f:
+            f.write(b"recorder")
+        plays = []
+
+        def fake_record_one(st, sc, game, ddir, timeout, env=None):
+            text = logs[len(plays) % len(logs)](sc["id"])
+            plays.append(sc["id"])
+            with open(env["KPV_OUT"], "w") as f:
+                f.write(text)
+            with open(os.path.join(ddir, sc["demo"]), "wb") as f:
+                f.write(b"demo")
+            return ""
+
+        orig = sr.record_one
+        sr.record_one = fake_record_one
+        self.addCleanup(setattr, sr, "record_one", orig)
+        return rec, plays
+
+    def test_bake_and_run_with_a_recorder(self):
+        sr = self.run_mod
+        rec, plays = self.recorder_setup([lambda sid: gs_log(5)])
+        self.assertEqual(sr.bake(self.st, self.game, self.store, "retail", "small", recorder=rec), [])
+        self.assertEqual(plays, ["a", "a", "b", "b"], "each scenario played twice for the reference")
+        gdir = sr.gamestate_ref_dir(self.store, self.st, "retail")
+        self.assertTrue(os.path.isfile(os.path.join(gdir, "a.log")))
+        self.assertFalse(os.path.exists(os.path.join(gdir, "repeat", "a.log")), "the repeat is not kept")
+        self.assertEqual(sr.bake(self.st, self.game, self.store, "retail", "small", recorder=rec), [])
+        self.assertEqual(len(plays), 4, "an existing reference game state is not recorded again")
+        # the new build: scenario b's state differs from frame 3
+        rec_logs = {"a": gs_log(5), "b": gs_log(5, change_at=3)}
+        self.recorder_setup([lambda sid: rec_logs[sid]])
+        out = os.path.join(self.tmp.name, "out")
+        summary = sr.run(self.st, self.game, self.store, out, recorder=rec)
+        g = summary["gamestate"]["scenarios"]
+        self.assertEqual(g["a"]["verdict"], "SAME")
+        self.assertEqual(g["b"]["verdict"], "DIFFERENT")
+        self.assertEqual(g["b"]["refs"]["retail"]["categories"]["state"]["first"], 3)
+        self.assertIn("game state vs retail: 1 DIFFERENT, 1 SAME", "\n".join(sr.headline(summary)))
+        self.assertEqual(sr.gamestate_bad(summary), ["b"])
+        with open(os.path.join(out, "summary.html"), encoding="utf-8") as f:
+            self.assertIn("game state vs retail", f.read())
+        with open(os.path.join(self.game, "main", "gamex86.dll"), "rb") as f:
+            self.assertEqual(f.read(), b"game", "the install's own game DLL is back")
+
+    def test_reference_game_state_must_repeat(self):
+        sr = self.run_mod
+        rec, plays = self.recorder_setup([lambda sid: gs_log(5), lambda sid: gs_log(5, change_at=2)])
+        problems = sr.bake(self.st, self.game, self.store, "retail", "small", only="a", recorder=rec)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("two plays on the same install differ", problems[0])
+        rr = sr.load_json(os.path.join(sr.gamestate_ref_dir(self.store, self.st, "retail"), "gamestate.json"))
+        self.assertFalse(rr["scenarios"]["a"]["ok"])
+        # a run then reports the scenario as MISSING rather than comparing against it
+        self.recorder_setup([lambda sid: gs_log(5)])
+        summary = sr.run(self.st, self.game, self.store, os.path.join(self.tmp.name, "o"), only="a", recorder=rec)
+        self.assertEqual(summary["gamestate"]["scenarios"]["a"]["verdict"], "MISSING")
+
+    def test_run_needs_the_same_recorder(self):
+        sr = self.run_mod
+        rec, plays = self.recorder_setup([lambda sid: gs_log(3)])
+        sr.bake(self.st, self.game, self.store, "retail", "small", only="a", recorder=rec)
+        with open(rec, "wb") as f:
+            f.write(b"another recorder")
+        summary = sr.run(self.st, self.game, self.store, os.path.join(self.tmp.name, "o"), only="a", recorder=rec)
+        row = summary["gamestate"]["scenarios"]["a"]
+        self.assertEqual(row["verdict"], "MISSING")
+        self.assertIn("another recorder", row["refs"]["retail"]["detail"][0])
+
+
+def gs_log(frames, change_at=None, raw_at=None, event_at=None):
+    """A recorder log of `frames` frames on one map; from frame change_at an entity's state differs, from raw_at only
+    the raw float hash, at event_at one event."""
+    lines = ["KPV api=3", "INIT", "SPAWN m ents=1 len=1 spawn="]
+    for n in range(frames + 1):
+        if n == 0:
+            lines.append("E 1 o=0,0,0 m=1")
+        if change_at is not None and n == change_at:
+            lines.append("E 1 o=8,0,0 m=1")
+        if event_at is not None and n == event_at:
+            lines.append("S 1 0 3 255 64 0")
+        q = "q%d" % (2 if change_at is not None and n >= change_at else 1)
+        raw = "r%d" % (2 if raw_at is not None and n >= raw_at else 1)
+        lines.append("F %d n=2 inuse=1 %s raw=%s ev=e msg=m tr=0/t" % (n, "q=" + q, raw))
+    return "\n".join(lines) + "\n"
+
+
+class GameState(unittest.TestCase):
+    def write(self, d, name, text):
+        p = os.path.join(d, name)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def test_verdicts(self):
+        from kpb import gamestate
+        with tempfile.TemporaryDirectory() as d:
+            ref = self.write(d, "ref.log", gs_log(6))
+            self.assertEqual(gamestate.compare(ref, self.write(d, "same.log", gs_log(6)))["verdict"], "SAME")
+            self.assertEqual(gamestate.compare(ref, self.write(d, "short.log", gs_log(5)))["verdict"], "SAME",
+                             "a log stopped a frame earlier is compared over the frames both have")
+            r = gamestate.compare(ref, self.write(d, "raw.log", gs_log(6, raw_at=2)))
+            self.assertEqual(r["verdict"], "TINY")
+            self.assertEqual(r["categories"]["raw"], {"first": 2, "count": 5})
+            r = gamestate.compare(ref, self.write(d, "state.log", gs_log(6, change_at=4)))
+            self.assertEqual(r["verdict"], "DIFFERENT")
+            self.assertEqual(r["categories"]["state"]["first"], 4)
+            self.assertTrue(any("entity 1: o 0,0,0 -> 8,0,0" in x for x in r["detail"]), r["detail"])
+            r = gamestate.compare(ref, self.write(d, "event.log", gs_log(6, event_at=3)))
+            self.assertEqual(r["verdict"], "DIFFERENT")
+            self.assertEqual(r["categories"]["events"]["first"], 3)
+            self.assertTrue(any("S 1 0 3" in x for x in r["detail"]), r["detail"])
+            self.assertEqual(gamestate.compare(ref, os.path.join(d, "none.log"))["verdict"], "MISSING")
+            self.assertEqual(gamestate.compare(ref, self.write(d, "empty.log", "KPV api=3\n"))["verdict"], "MISSING")
+
+    def test_a_removed_entity_is_a_state_difference(self):
+        from kpb import gamestate
+        with tempfile.TemporaryDirectory() as d:
+            ref = self.write(d, "ref.log", gs_log(3))
+            new = self.write(d, "new.log", gs_log(3).replace("F 2 ", "X 1\nF 2 "))
+            r = gamestate.compare(ref, new)
+            self.assertEqual(r["verdict"], "DIFFERENT")
+            self.assertTrue(any("exists only in the reference" in x for x in r["detail"]), r["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,7 @@ import shutil
 import time
 
 from . import __version__, compare, imageio, procs, session, suite
+from . import gamestate as gamestate_mod
 from .install import sha256_file
 
 
@@ -182,27 +183,88 @@ def gamestate_dir(store, st, name):
     return os.path.join(suite_dir(store, st), "gamestate", name)
 
 
-def gamestate(st, game, store, name, recorder, only=None, timeout=180, force=False):
-    """Play the generated scenarios' scripts on `game` (any build) with a recording game DLL in place of the install's
-    own, and keep each scenario's game state log and demo under <store>/<suite>/gamestate/<name>/.
+def gamestate_ref_dir(store, st, ref):
+    return os.path.join(suite_dir(store, st), "refs", ref, "gamestate")
 
-    The recording DLL is not part of kp-bench: it is given with --recorder. kp-bench copies the install's gamex86.dll
-    beside it as gamex86_real.dll, puts the recorder in its place, sets KPV_OUT to the log path for each scenario, and
-    puts the install back afterwards (the restore manifest covers an interruption). Two recordings (two builds, or the
-    same build twice) are then compared with the recorder's own tool.
-    """
-    game = os.path.abspath(game)
-    recorder = os.path.abspath(recorder)
-    if not os.path.isfile(recorder):
-        raise suite.SuiteError("%s: no such file" % recorder)
-    gdll = os.path.join(game, "main", "gamex86.dll")
-    if not os.path.isfile(gdll):
-        raise suite.SuiteError("%s has no main\\gamex86.dll to wrap" % game)
+
+def live_scenarios(st, only, profiles=None):
+    """The scenarios with a script to play live (fixed demos have none), in suite order; with profiles, the union of
+    what `only` selects for each."""
+    want = set()
+    for p in (profiles or [None]):
+        want |= {sc["id"] for sc in selected(st, only, p)}
+    return [sc for sc in st["scenarios"] if sc["id"] in want and sc["generated"]]
+
+
+class Recorded:
+    """The install with a recording game DLL in place of its own, for a block of live plays. Holds the game lock.
+
+    The recording DLL is not part of kp-bench (--recorder). The install's gamex86.dll is copied beside it as
+    gamex86_real.dll (the recorder loads that), the recorder takes its place, and the install is put back at the end;
+    the restore manifest covers an interruption. After the block, `problems` lists anything not restored."""
+
+    def __init__(self, game, recorder):
+        self.game = os.path.abspath(game)
+        self.recorder = os.path.abspath(recorder)
+        if not os.path.isfile(self.recorder):
+            raise suite.SuiteError("%s: no such file" % self.recorder)
+        self.gdll = os.path.join(self.game, "main", "gamex86.dll")
+        if not os.path.isfile(self.gdll):
+            raise suite.SuiteError("%s has no main\\gamex86.dll to wrap" % self.game)
+        self.recorder_sha256 = sha256_file(self.recorder)
+        self.problems = []
+
+    def __enter__(self):
+        from .install import Install
+        self.lock = procs.Lock()
+        self.lock.__enter__()
+        try:
+            self.inst = Install(self.game)
+            self.inst.begin()
+            try:
+                self.inst.add_file(self.gdll, RECORDER_REAL)
+                self.inst.replace_file("main/gamex86.dll", self.recorder)
+            except Exception:
+                self.inst.end()
+                raise
+        except Exception:
+            self.lock.__exit__(None, None, None)
+            raise
+        return self
+
+    def play(self, st, sc, logp, timeout=180):
+        """One live play of scenario sc's script: the log goes to logp, the demo it records beside it. '' or the error."""
+        d = os.path.dirname(os.path.abspath(logp))
+        os.makedirs(d, exist_ok=True)
+        for p in (logp, os.path.join(d, sc["demo"])):
+            if os.path.exists(p):
+                os.remove(p)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("KPV_")}   # no bot, frame limit or trace dump
+        env[RECORDER_LOG_ENV] = os.path.abspath(logp)
+        err = record_one(st, sc, self.game, d, timeout, env=env)
+        self.inst.reset_run_state()
+        if not err and not os.path.isfile(logp):
+            err = "the recorder wrote no log (is it a recording game DLL?)"
+        return err
+
+    def __exit__(self, *exc):
+        try:
+            self.problems = self.inst.end()
+        finally:
+            self.lock.__exit__(*exc)
+        return False
+
+
+def gamestate(st, game, store, name, recorder, only=None, timeout=180, force=False):
+    """Play the scenarios' scripts live on `game` (any build) through a recording game DLL and keep each scenario's log
+    and demo under <store>/<suite>/gamestate/<name>/ (for comparing by hand; `bake` and `run` with --recorder do this
+    as part of the suite)."""
+    rec_env = Recorded(game, recorder)
     out = gamestate_dir(store, st, name)
     os.makedirs(out, exist_ok=True)
     meta_path = os.path.join(out, "gamestate.json")
     meta = load_json(meta_path, {})
-    todo = [sc for sc in selected(st, only) if sc["generated"]]
+    todo = live_scenarios(st, only)
     skipped = [sc["id"] for sc in selected(st, only) if not sc["generated"]]
     if skipped:
         log("not recorded (fixed demos, no script to play): %s" % ", ".join(skipped))
@@ -210,50 +272,121 @@ def gamestate(st, game, store, name, recorder, only=None, timeout=180, force=Fal
         have = [sc["id"] for sc in todo if os.path.exists(os.path.join(out, sc["id"] + ".log"))]
         if have:
             raise suite.SuiteError("%s already holds %s: use another --name, or --force" % (out, ", ".join(have)))
-    hashes = install_hashes(game)
-    meta.update({"install": game, "install_hashes": hashes, "recorder": recorder,
-                 "recorder_sha256": sha256_file(recorder), "suite_version": st["version"], "kpbench": __version__})
+    meta.update({"install": rec_env.game, "install_hashes": install_hashes(rec_env.game), "recorder": rec_env.recorder,
+                 "recorder_sha256": rec_env.recorder_sha256, "suite_version": st["version"], "kpbench": __version__})
     meta.setdefault("scenarios", {})
     failed = []
-    with procs.Lock():
-        if procs.game_running():
-            raise procs.BusyError("Kingpin is running: close it first")
-        from .install import Install
-        inst = Install(game)
-        inst.begin()
-        try:
-            inst.add_file(gdll, RECORDER_REAL)
-            inst.replace_file("main/gamex86.dll", recorder)
-            for sc in todo:
-                logp = os.path.join(out, sc["id"] + ".log")
-                for p in (logp, os.path.join(out, sc["demo"])):
-                    if os.path.exists(p):
-                        os.remove(p)
-                env = dict(os.environ)
-                env[RECORDER_LOG_ENV] = logp
-                for k in [k for k in env if k.startswith("KPV_") and k != RECORDER_LOG_ENV]:
-                    del env[k]                  # no bot, frame limit or trace dump from the caller's environment
-                err = record_one(st, sc, game, out, timeout, env=env)
-                inst.reset_run_state()
-                if not err and not os.path.isfile(logp):
-                    err = "the recorder wrote no log (is it a recording game DLL?)"
-                rec = {"ok": not err, "map": sc["map"], "length": sc["length"],
-                       "date": time.strftime("%Y-%m-%d %H:%M:%S")}
-                if err:
-                    rec["error"] = err
-                    failed.append("%s: %s" % (sc["id"], err))
-                    log("%s: FAILED: %s" % (sc["id"], err))
-                else:
-                    rec["log_sha256"] = sha256_file(logp)
-                    log("%s: recorded %s (%d bytes)" % (sc["id"], os.path.basename(logp), os.path.getsize(logp)))
-                meta["scenarios"][sc["id"]] = rec
-                save_json(meta_path, meta)
-        finally:
-            problems = inst.end()
-        for p in problems:
-            failed.append("install not restored: %s" % p)
+    with rec_env:
+        for sc in todo:
+            logp = os.path.join(out, sc["id"] + ".log")
+            err = rec_env.play(st, sc, logp)
+            rec = {"ok": not err, "map": sc["map"], "length": sc["length"], "date": time.strftime("%Y-%m-%d %H:%M:%S")}
+            if err:
+                rec["error"] = err
+                failed.append("%s: %s" % (sc["id"], err))
+                log("%s: FAILED: %s" % (sc["id"], err))
+            else:
+                rec["log_sha256"] = sha256_file(logp)
+                log("%s: recorded %s (%d bytes)" % (sc["id"], os.path.basename(logp), os.path.getsize(logp)))
+            meta["scenarios"][sc["id"]] = rec
+            save_json(meta_path, meta)
+    failed += ["install not restored: %s" % p for p in rec_env.problems]
     save_json(meta_path, meta)
     return failed
+
+
+def bake_gamestate(st, game, store, ref, recorder, only=None, force=False):
+    """Record the reference game state of `game` for reference `ref`: each live scenario is played twice and kept only
+    when the two logs are identical (a scenario that does not repeat exactly on one build cannot be compared between
+    two). One set per reference, under refs/<ref>/gamestate/: resolution and look settings do not touch the game."""
+    rec_env = Recorded(game, recorder)
+    base = gamestate_ref_dir(store, st, ref)
+    path = os.path.join(base, "gamestate.json")
+    hashes = install_hashes(rec_env.game)
+    rec = load_json(path, None) or {"suite": st["suite"], "ref": ref, "scenarios": {}}
+    if rec.get("install") and rec["install"] != hashes and not force:
+        raise suite.SuiteError("%s was recorded from a different install; use --force to replace it" % path)
+    if rec.get("recorder_sha256") and rec["recorder_sha256"] != rec_env.recorder_sha256:
+        log("the recorder changed since the reference game state was recorded: recording it again")
+        rec["scenarios"] = {}
+    rec.update(install=hashes, install_path=rec_env.game, recorder=rec_env.recorder,
+               recorder_sha256=rec_env.recorder_sha256, suite_version=st["version"], tool_version=__version__)
+    todo = [sc for sc in live_scenarios(st, only)
+            if force or not (rec["scenarios"].get(sc["id"], {}).get("ok")
+                             and os.path.isfile(os.path.join(base, sc["id"] + ".log")))]
+    problems = []
+    if not todo:
+        log("reference game state %s: already recorded" % ref)
+        return problems
+    with rec_env:
+        for sc in todo:
+            log("== game state %s: %s (played twice)" % (ref, sc["id"]))
+            first = os.path.join(base, sc["id"] + ".log")
+            second = os.path.join(base, "repeat", sc["id"] + ".log")
+            err = rec_env.play(st, sc, first) or rec_env.play(st, sc, second)
+            row = {"date": time.strftime("%Y-%m-%d %H:%M:%S")}
+            res = None
+            if not err:
+                res = gamestate_mod.compare(first, second)
+                row["repeat"] = res["verdict"]
+                if res["verdict"] != "SAME":
+                    err = "two plays on the same install differ (%s): %s" % (
+                        res["verdict"], " ".join(x.strip() for x in res["detail"][:3]))
+            if err:
+                row.update(ok=False, error=err)
+                problems.append("%s: %s" % (sc["id"], err))
+                log("   %s: FAILED: %s" % (sc["id"], err))
+            else:
+                row.update(ok=True, log_sha256=sha256_file(first), frames=res["frames"])
+                os.remove(second)
+                log("   %s: recorded; it repeats exactly (%d frames)" % (sc["id"], res["frames"]))
+            rec["scenarios"][sc["id"]] = row
+            save_json(path, rec)
+    problems += ["install not restored: %s" % p for p in rec_env.problems]
+    save_json(path, rec)
+    return problems
+
+
+def run_gamestate(st, game, store, out, names, only, recorder):
+    """The game state part of `run`: play each live scenario on the new build through the recorder and compare its log
+    with the reference game state of every reference the profiles compare against."""
+    rec_env = Recorded(game, recorder)
+    refs = list(dict.fromkeys(st["profiles"][n]["against"] for n in names))
+    res = {"recorder_sha256": rec_env.recorder_sha256, "against": refs, "scenarios": {}}
+    ref_recs = {r: load_json(os.path.join(gamestate_ref_dir(store, st, r), "gamestate.json")) for r in refs}
+    with rec_env:
+        for sc in live_scenarios(st, only, names):
+            row = {"refs": {}}
+            res["scenarios"][sc["id"]] = row
+            usable = []
+            for r in refs:
+                rr = ref_recs.get(r)
+                if not rr:
+                    row["refs"][r] = {"verdict": "MISSING", "detail": ["no reference game state: bake %s with --recorder" % r]}
+                elif rr.get("recorder_sha256") != rec_env.recorder_sha256:
+                    row["refs"][r] = {"verdict": "MISSING", "detail": ["the reference was recorded with another recorder: "
+                                                                       "bake %s with --recorder again" % r]}
+                elif not rr["scenarios"].get(sc["id"], {}).get("ok"):
+                    row["refs"][r] = {"verdict": "MISSING", "detail": ["no usable reference game state for this scenario"]}
+                else:
+                    usable.append(r)
+            if usable:
+                logp = os.path.join(out, "gamestate", sc["id"] + ".log")
+                log("== game state: %s" % sc["id"])
+                err = rec_env.play(st, sc, logp)
+                for r in usable:
+                    if err:
+                        row["refs"][r] = {"verdict": "MISSING", "detail": [err]}
+                    else:
+                        row["refs"][r] = gamestate_mod.compare(
+                            os.path.join(gamestate_ref_dir(store, st, r), sc["id"] + ".log"), logp)
+                if not err:
+                    row["log"] = os.path.relpath(logp, out)
+            row["verdict"] = worst([x["verdict"] for x in row["refs"].values()])
+            log("   %s: game state %s" % (sc["id"], row["verdict"]))
+    if rec_env.problems:
+        res["install_problems"] = rec_env.problems
+    return res
 
 
 # ---------------------------------------------------------------- demos in an install
@@ -321,10 +454,13 @@ def captured_frames(meta):
 
 # ---------------------------------------------------------------- bake
 
-def bake(st, game, store, ref, profile, only=None, runs=2, force=False, capture_mode="gl"):
-    """Capture `game` as reference `ref` for one profile: 2 x runs pictures per frame (both sides of a session)."""
+def bake(st, game, store, ref, profile, only=None, runs=2, force=False, capture_mode="gl", recorder=None):
+    """Capture `game` as reference `ref` for one profile: 2 x runs pictures per frame (both sides of a session).
+    With a recorder, also its reference game state (bake_gamestate), once per reference."""
     if profile not in st["profiles"]:
         raise suite.SuiteError("no profile %r" % profile)
+    if recorder:
+        Recorded(game, recorder)                 # checks the recorder and the install before any capture
     p = st["profiles"][profile]
     if p["against"] != ref:
         log("note: profile %s compares against %r, not %r" % (profile, p["against"], ref))
@@ -360,6 +496,8 @@ def bake(st, game, store, ref, profile, only=None, runs=2, force=False, capture_
             save_json(bake_path, rec)
     finally:
         placer.remove()
+    if recorder:
+        problems += ["game state " + p for p in bake_gamestate(st, game, store, ref, recorder, only, force)]
     return problems
 
 
@@ -380,11 +518,14 @@ def check_capture(meta, out, profile):
 
 # ---------------------------------------------------------------- run (check a new build)
 
-def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl", jobs=None, quick=False):
+def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl", jobs=None, quick=False, recorder=None):
     """Capture every scenario back to back; the comparisons run meanwhile in worker processes (`jobs` of them, default:
     the CPU count less two), one job per frame. The summary is saved whenever a scenario's last frame comes back.
     quick: the suite's `quick` group (its profiles, each with its scenarios), one game run per scenario (the
-    reference's own repeat runs give the noise floor)."""
+    reference's own repeat runs give the noise floor). recorder: after the pictures, each live scenario is also
+    played through the recording game DLL and its game state compared with the reference's (run_gamestate)."""
+    if recorder:
+        Recorded(game, recorder)                 # checks the recorder and the install before any capture
     if quick:
         if "quick" not in st["groups"]:
             raise suite.SuiteError("the suite has no `quick` group")
@@ -456,6 +597,9 @@ def run(st, game, store, out, profiles=None, only=None, runs=1, capture_mode="gl
                     pending = collect(pending, summary, out, wait=False)
         finally:
             placer.remove()
+        if recorder:                              # while the picture comparisons run
+            summary["gamestate"] = run_gamestate(st, game, store, out, names, only, recorder)
+            save_json(os.path.join(out, "summary.json"), summary)
         if pending:
             log("captures done; waiting for %d scenario comparisons" % len(pending))
         collect(pending, summary, out, wait=True)
@@ -599,7 +743,27 @@ def headline(summary):
             "%d %s" % (len(v), k) for k, v in sorted(counts.items(), key=lambda kv: ORDER.index(kv[0]) if kv[0] in ORDER else -1))))
         if bad:
             lines.append("  look at: " + ", ".join(bad))
+    gs = summary.get("gamestate")
+    if gs:
+        counts = {}
+        for sid, row in gs["scenarios"].items():
+            counts.setdefault(row["verdict"], []).append(sid)
+        lines.append("game state vs %s: %s" % (", ".join(gs["against"]), ", ".join(
+            "%d %s" % (len(v), k) for k, v in sorted(counts.items(), key=lambda kv: ORDER.index(kv[0]) if kv[0] in ORDER else -1))
+            or "no scenario with a script"))
+        bad = counts.get("DIFFERENT", []) + counts.get("MISSING", [])
+        if bad:
+            lines.append("  look at: " + ", ".join(bad))
+        if gs.get("install_problems"):
+            lines.append("  install not restored: " + "; ".join(gs["install_problems"]))
     return lines
+
+
+def gamestate_bad(summary):
+    """The scenarios whose game state is DIFFERENT or MISSING (and install problems), for the exit code."""
+    gs = summary.get("gamestate") or {}
+    return [sid for sid, row in gs.get("scenarios", {}).items() if row["verdict"] in ("DIFFERENT", "MISSING")] + \
+        list(gs.get("install_problems", []))
 
 
 def write_html(out, summary):
@@ -624,6 +788,24 @@ def write_html(out, summary):
                 for f in row.get("frames", []))
             parts.append("<tr><td>%s</td><td class='%s'>%s%s</td><td>%s</td></tr>" % (
                 e(sid), e(v), e(v), "<br>" + e(row["error"]) if row.get("error") else "", cells))
+        parts.append("</table>")
+    gs = summary.get("gamestate")
+    if gs:
+        parts.append("<h2>game state vs %s</h2><p>Each scenario played live through the recording game DLL; its log "
+                     "compared frame by frame with the reference's. TINY: only raw float bits or traces differ, never "
+                     "the game state or its events.</p><table><tr><th>scenario</th><th>verdict</th><th>details</th></tr>"
+                     % e(", ".join(gs["against"])))
+        for sid, row in gs["scenarios"].items():
+            det = []
+            for r, res in row["refs"].items():
+                cats = ", ".join("%s from frame %s (%d frames)" % (c, v["first"], v["count"])
+                                 for c, v in res.get("categories", {}).items())
+                det.append("<b>%s</b>: %s%s%s" % (e(r), e(res["verdict"]), " &mdash; " + e(cats) if cats else "",
+                                                  "".join("<br>" + e(x) for x in res.get("detail", []))))
+            if row.get("log"):
+                det.append("<a href='%s'>log</a>" % e(row["log"].replace(os.sep, "/")))
+            parts.append("<tr><td>%s</td><td class='%s'>%s</td><td>%s</td></tr>" % (
+                e(sid), e(row["verdict"]), e(row["verdict"]), "<br>".join(det)))
         parts.append("</table>")
     with open(os.path.join(out, "summary.html"), "w", encoding="utf-8") as f:
         f.write("\n".join(parts))
