@@ -136,6 +136,15 @@ N,N`) and records the reason. Later runs compare those frames with the approved 
 nothing changed (the report shows the reason and links the approved difference), DIFFERENT when the picture changed again.
 Frames that match the reference stay checked against it. Accepting a scenario again without `--frames` replaces its approval.
 
+**Game state recordings.** Pictures show what the client draws; they cannot show whether the game itself ran the same.
+`suite gamestate SUITE.yaml --game DIR --store DIR --name NAME --recorder DLL` plays each scripted scene live on any build (a
+real game on a listen server, the same scripts `record` uses) with a recording game DLL in place of the install's own, and
+keeps each scene's log in `<store>/<suite>/gamestate/NAME/`. kp-bench does not provide the recording DLL: it copies the
+install's `main\gamex86.dll` beside it as `gamex86_real.dll` (the recorder loads that), puts the recorder in its place, tells
+it where to write through the `KPV_OUT` environment variable, and puts the install back afterwards. Record the same build
+twice first: two recordings of one build must be identical before a difference between two builds means anything. Scenes
+that play a fixed demo have no script and are skipped.
+
 The store contains pictures and demos of the game: keep it to yourself and out of any repository.
 
 ## Commands
@@ -146,7 +155,7 @@ The store contains pictures and demos of the game: keep it to yourself and out o
 | `kpbench.py report OUTDIR` | rebuild the report (thresholds can be changed) |
 | `kpbench.py diff DIR_A DIR_B [--out DIR]` | compare two folders of `kpshot_N.tga` pictures |
 | `kpbench.py restore --game DIR [DIR] [--accept]` | put installs back after an interrupted run |
-| `kpbench.py suite check\|record\|bake\|run SUITE.yaml ...` | suites, see above |
+| `kpbench.py suite check\|record\|gamestate\|bake\|run SUITE.yaml ...` | suites, see above |
 
 | Option of `run` | |
 | --- | --- |

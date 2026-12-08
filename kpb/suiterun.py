@@ -8,6 +8,9 @@ Store layout (--store DIR, one folder per suite):
   <store>/<suite>/accepted/<profile>/<id>/      approved differences: the build's own pictures of frames that differ from
                                                  the reference on purpose (meta.json, shots/, approved/diff_N.png against
                                                  the reference); accepted.json lists the frames and the reason
+  <store>/<suite>/gamestate/<name>/<id>.log     `suite gamestate`: the recording game DLL's log of a scenario played on
+                                                 one build, with the demo it recorded and gamestate.json (install and
+                                                 recorder hashes, per-scenario result)
 A check writes <out>/<profile>/<id>/ (the new build's capture session), diff pictures and summary.json / summary.html.
 An accepted frame is compared with the approved picture instead of the reference: KNOWN while it is unchanged.
 
@@ -126,7 +129,7 @@ def record(st, game, store, only=None, timeout=180):
     return failed
 
 
-def record_one(st, sc, game, ddir, timeout):
+def record_one(st, sc, game, ddir, timeout, env=None):
     import subprocess
     main = os.path.join(game, "main")
     cfg = os.path.join(main, "kpb_rec_%s.cfg" % sc["id"])
@@ -138,7 +141,7 @@ def record_one(st, sc, game, ddir, timeout):
         f.write(suite.record_script(st, sc["id"]).encode("ascii"))
     if os.path.exists(log_path):
         os.remove(log_path)
-    proc = subprocess.Popen([os.path.join(game, "kingpin.exe")] + suite.record_args(st, sc["id"]), cwd=game)
+    proc = subprocess.Popen([os.path.join(game, "kingpin.exe")] + suite.record_args(st, sc["id"]), cwd=game, env=env)
     release = procs.die_with_us(proc)
     err = ""
     try:
@@ -167,6 +170,90 @@ def record_one(st, sc, game, ddir, timeout):
         return err
     shutil.move(made, os.path.join(ddir, sc["demo"]))
     return ""
+
+
+# ---------------------------------------------------------------- game state recordings
+
+RECORDER_REAL = "main/gamex86_real.dll"     # where the recording DLL expects the original game DLL
+RECORDER_LOG_ENV = "KPV_OUT"                # the recording DLL writes its log to the path in this variable
+
+
+def gamestate_dir(store, st, name):
+    return os.path.join(suite_dir(store, st), "gamestate", name)
+
+
+def gamestate(st, game, store, name, recorder, only=None, timeout=180, force=False):
+    """Play the generated scenarios' scripts on `game` (any build) with a recording game DLL in place of the install's
+    own, and keep each scenario's game state log and demo under <store>/<suite>/gamestate/<name>/.
+
+    The recording DLL is not part of kp-bench: it is given with --recorder. kp-bench copies the install's gamex86.dll
+    beside it as gamex86_real.dll, puts the recorder in its place, sets KPV_OUT to the log path for each scenario, and
+    puts the install back afterwards (the restore manifest covers an interruption). Two recordings (two builds, or the
+    same build twice) are then compared with the recorder's own tool.
+    """
+    game = os.path.abspath(game)
+    recorder = os.path.abspath(recorder)
+    if not os.path.isfile(recorder):
+        raise suite.SuiteError("%s: no such file" % recorder)
+    gdll = os.path.join(game, "main", "gamex86.dll")
+    if not os.path.isfile(gdll):
+        raise suite.SuiteError("%s has no main\\gamex86.dll to wrap" % game)
+    out = gamestate_dir(store, st, name)
+    os.makedirs(out, exist_ok=True)
+    meta_path = os.path.join(out, "gamestate.json")
+    meta = load_json(meta_path, {})
+    todo = [sc for sc in selected(st, only) if sc["generated"]]
+    skipped = [sc["id"] for sc in selected(st, only) if not sc["generated"]]
+    if skipped:
+        log("not recorded (fixed demos, no script to play): %s" % ", ".join(skipped))
+    if not force:
+        have = [sc["id"] for sc in todo if os.path.exists(os.path.join(out, sc["id"] + ".log"))]
+        if have:
+            raise suite.SuiteError("%s already holds %s: use another --name, or --force" % (out, ", ".join(have)))
+    hashes = install_hashes(game)
+    meta.update({"install": game, "install_hashes": hashes, "recorder": recorder,
+                 "recorder_sha256": sha256_file(recorder), "suite_version": st["version"], "kpbench": __version__})
+    meta.setdefault("scenarios", {})
+    failed = []
+    with procs.Lock():
+        if procs.game_running():
+            raise procs.BusyError("Kingpin is running: close it first")
+        from .install import Install
+        inst = Install(game)
+        inst.begin()
+        try:
+            inst.add_file(gdll, RECORDER_REAL)
+            inst.replace_file("main/gamex86.dll", recorder)
+            for sc in todo:
+                logp = os.path.join(out, sc["id"] + ".log")
+                for p in (logp, os.path.join(out, sc["demo"])):
+                    if os.path.exists(p):
+                        os.remove(p)
+                env = dict(os.environ)
+                env[RECORDER_LOG_ENV] = logp
+                for k in [k for k in env if k.startswith("KPV_") and k != RECORDER_LOG_ENV]:
+                    del env[k]                  # no bot, frame limit or trace dump from the caller's environment
+                err = record_one(st, sc, game, out, timeout, env=env)
+                inst.reset_run_state()
+                if not err and not os.path.isfile(logp):
+                    err = "the recorder wrote no log (is it a recording game DLL?)"
+                rec = {"ok": not err, "map": sc["map"], "length": sc["length"],
+                       "date": time.strftime("%Y-%m-%d %H:%M:%S")}
+                if err:
+                    rec["error"] = err
+                    failed.append("%s: %s" % (sc["id"], err))
+                    log("%s: FAILED: %s" % (sc["id"], err))
+                else:
+                    rec["log_sha256"] = sha256_file(logp)
+                    log("%s: recorded %s (%d bytes)" % (sc["id"], os.path.basename(logp), os.path.getsize(logp)))
+                meta["scenarios"][sc["id"]] = rec
+                save_json(meta_path, meta)
+        finally:
+            problems = inst.end()
+        for p in problems:
+            failed.append("install not restored: %s" % p)
+    save_json(meta_path, meta)
+    return failed
 
 
 # ---------------------------------------------------------------- demos in an install

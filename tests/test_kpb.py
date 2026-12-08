@@ -228,6 +228,35 @@ class Restore(unittest.TestCase):
             with open(os.path.join(d, "wsock32.dll"), "rb") as f:        # never touched
                 self.assertEqual(f.read(), b"patch")
 
+    def test_replaced_file_comes_back(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as r:
+            self.make(d)
+            self.put(d, "main/gamex86.dll", b"game")
+            self.put(r, "rec.dll", b"recorder")
+            inst = install.Install(d)
+            inst.begin()
+            inst.add_file(os.path.join(d, "main", "gamex86.dll"), "main/gamex86_real.dll")
+            inst.replace_file("main/gamex86.dll", os.path.join(r, "rec.dll"))
+            self.assertEqual(self.get(d, "main", "gamex86.dll"), b"recorder")
+            self.assertEqual(self.get(d, "main", "gamex86_real.dll"), b"game")
+            with self.assertRaises(install.InstallError):
+                inst.replace_file("main/nothere.dll", os.path.join(r, "rec.dll"))
+            self.assertEqual(inst.end(), [])
+            self.assertEqual(self.get(d, "main", "gamex86.dll"), b"game")
+            self.assertFalse(os.path.exists(os.path.join(d, "main", "gamex86_real.dll")))
+
+    def test_replaced_file_comes_back_after_an_interruption(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as r,                 contextlib.redirect_stderr(io.StringIO()):
+            self.make(d)
+            self.put(d, "main/gamex86.dll", b"game")
+            self.put(r, "rec.dll", b"recorder")
+            inst = install.Install(d)
+            inst.begin()
+            inst.replace_file("main/gamex86.dll", os.path.join(r, "rec.dll"))
+            # killed here: the restore command puts the original back
+            self.assertEqual(install.restore_from_state(d, later=True), [])
+            self.assertEqual(self.get(d, "main", "gamex86.dll"), b"game")
+
     def test_unrestorable_change_is_reported(self):
         with tempfile.TemporaryDirectory() as d:
             self.make(d)
@@ -514,6 +543,67 @@ class SuiteRun(unittest.TestCase):
                 meta["runs"].append({"side": side, "kind": "capture", "ok": True, "shot_dir": os.path.relpath(d, out)})
         self.run_mod.save_json(os.path.join(out, "meta.json"), meta)
         return 0, meta
+
+    def test_gamestate(self):
+        sr = self.run_mod
+        main = os.path.join(self.game, "main")
+        with open(os.path.join(main, "gamex86.dll"), "wb") as f:
+            f.write(b"game")
+        rec = os.path.join(self.tmp.name, "recorder.dll")
+        with open(rec, "wb") as f:
+            f.write(b"recorder")
+        seen = []
+
+        def fake_record_one(st, sc, game, ddir, timeout, env=None):
+            with open(os.path.join(game, "main", "gamex86.dll"), "rb") as f:
+                dll = f.read()
+            with open(os.path.join(game, "main", "gamex86_real.dll"), "rb") as f:
+                real = f.read()
+            seen.append((sc["id"], dll, real, env.get("KPV_OUT"), env.get("KPV_BOT")))
+            with open(env["KPV_OUT"], "w") as f:
+                f.write("F 1\n")
+            with open(os.path.join(ddir, sc["demo"]), "wb") as f:
+                f.write(b"demo")
+            return ""
+
+        orig = sr.record_one
+        sr.record_one = fake_record_one
+        os.environ["KPV_BOT"] = "1"                 # the caller's recorder settings must not leak into the runs
+        try:
+            self.assertEqual(sr.gamestate(self.st, self.game, self.store, "build1", rec), [])
+            with self.assertRaises(self.suite.SuiteError):
+                sr.gamestate(self.st, self.game, self.store, "build1", rec)        # logs of that name exist
+            self.assertEqual(sr.gamestate(self.st, self.game, self.store, "build1", rec, only="b", force=True), [])
+        finally:
+            sr.record_one = orig
+            del os.environ["KPV_BOT"]
+        out = sr.gamestate_dir(self.store, self.st, "build1")
+        self.assertEqual([s[0] for s in seen], ["a", "b", "b"])
+        self.assertTrue(all(s[1] == b"recorder" and s[2] == b"game" and s[4] is None for s in seen))
+        self.assertEqual(seen[0][3], os.path.join(out, "a.log"))
+        meta = sr.load_json(os.path.join(out, "gamestate.json"))
+        self.assertTrue(meta["scenarios"]["a"]["ok"] and meta["scenarios"]["b"]["ok"])
+        self.assertEqual(meta["install_hashes"]["main/gamex86.dll"], install.sha256_file(os.path.join(main, "gamex86.dll")))
+        with open(os.path.join(main, "gamex86.dll"), "rb") as f:
+            self.assertEqual(f.read(), b"game", "the install's own game DLL is back")
+        self.assertFalse(os.path.exists(os.path.join(main, "gamex86_real.dll")))
+        self.assertFalse(os.path.exists(os.path.join(self.game, install.STATE_DIR)))
+
+    def test_gamestate_reports_a_missing_log(self):
+        sr = self.run_mod
+        with open(os.path.join(self.game, "main", "gamex86.dll"), "wb") as f:
+            f.write(b"game")
+        rec = os.path.join(self.tmp.name, "recorder.dll")
+        with open(rec, "wb") as f:
+            f.write(b"not a recorder")
+        orig = sr.record_one
+        sr.record_one = lambda st, sc, game, ddir, timeout, env=None: ""
+        try:
+            failed = sr.gamestate(self.st, self.game, self.store, "x", rec, only="a")
+        finally:
+            sr.record_one = orig
+        self.assertEqual(len(failed), 1)
+        self.assertIn("no log", failed[0])
 
     def test_frames(self):
         self.assertEqual(self.run_mod.frames_for(self.st["scenarios"][0]), ([6, 11], None))

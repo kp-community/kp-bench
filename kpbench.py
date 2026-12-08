@@ -7,6 +7,7 @@
   kpbench.py restore --game DIR
   kpbench.py suite  check SUITE.yaml | script SUITE.yaml ID [--out DIR]
   kpbench.py suite  record SUITE.yaml --game RETAIL --store DIR
+  kpbench.py suite  gamestate SUITE.yaml --game DIR --store DIR --name NAME --recorder DLL
   kpbench.py suite  bake SUITE.yaml --game DIR --store DIR --ref NAME --profile P
   kpbench.py suite  run SUITE.yaml --game NEW --store DIR --out DIR [--quick]
   kpbench.py suite  accept SUITE.yaml --game NEW --store DIR --profile P --only IDS --reason TEXT [--frames N,N]
@@ -85,6 +86,16 @@ def main(argv=None):
     ur.add_argument("--game", required=True, help="the retail install to record on")
     ur.add_argument("--store", required=True, help="folder for the suite's demos and references (keep it out of any repository)")
     ur.add_argument("--only", help="comma-separated scenario ids or group names")
+    ug = usub.add_parser("gamestate", help="play the suite's scripts on any build with a recording game DLL in place of the "
+                                           "install's own, and keep each scenario's game state log")
+    ug.add_argument("file")
+    ug.add_argument("--game", required=True, help="the install to play on (any build)")
+    ug.add_argument("--store", required=True)
+    ug.add_argument("--name", required=True, help="name of this recording, e.g. 1.21 or 1.22-rc2 (a folder in the store)")
+    ug.add_argument("--recorder", required=True, help="the recording gamex86.dll (it loads the original as gamex86_real.dll "
+                                                      "and writes its log to %%KPV_OUT%%)")
+    ug.add_argument("--only", help="comma-separated scenario ids or group names")
+    ug.add_argument("--force", action="store_true", help="record again over existing logs of the same name")
     ub = usub.add_parser("bake", help="capture an install's pictures as a named reference for one profile")
     ub.add_argument("file")
     ub.add_argument("--game", required=True)
@@ -175,7 +186,7 @@ def cmd_suite(a):
             if todo:
                 print("starts without moves (the map's spawn point is used): " + ", ".join(todo))
             return 0
-        if a.suite_cmd in ("record", "bake", "run", "accept"):
+        if a.suite_cmd in ("record", "gamestate", "bake", "run", "accept"):
             return cmd_suite_game(a, st)
         text = suite.record_script(st, a.id)
     except suite.SuiteError as e:
@@ -195,6 +206,9 @@ def cmd_suite_game(a, st):
     try:
         if a.suite_cmd == "record":
             failed = suiterun.record(st, a.game, a.store, a.only)
+        elif a.suite_cmd == "gamestate":
+            failed = suiterun.gamestate(st, a.game, a.store, a.name, a.recorder, a.only, force=a.force)
+            print("logs: " + suiterun.gamestate_dir(a.store, st, a.name))
         elif a.suite_cmd == "bake":
             failed = suiterun.bake(st, a.game, a.store, a.ref, a.profile, a.only, a.runs, a.force, a.capture)
         elif a.suite_cmd == "accept":
