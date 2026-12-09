@@ -7,8 +7,9 @@
   kpbench.py restore --game DIR
   kpbench.py suite  check SUITE.yaml | script SUITE.yaml ID [--out DIR]
   kpbench.py suite  record SUITE.yaml --game RETAIL --store DIR
-  kpbench.py suite  bake SUITE.yaml --game DIR --store DIR --ref NAME --profile P
-  kpbench.py suite  run SUITE.yaml --game NEW --store DIR --out DIR
+  kpbench.py suite  bake SUITE.yaml --game DIR --store DIR --ref NAME --profile P [--recorder DLL]
+  kpbench.py suite  run SUITE.yaml --game NEW --store DIR --out DIR [--quick] [--recorder DLL]
+  kpbench.py suite  accept SUITE.yaml --game NEW --store DIR --profile P --only IDS --reason TEXT [--frames N,N]
 
 Standard library only (Python 3.10+). Windows. If numpy is installed the picture comparison uses it (much faster, same numbers).
 """
@@ -83,28 +84,44 @@ def main(argv=None):
     ur.add_argument("file")
     ur.add_argument("--game", required=True, help="the retail install to record on")
     ur.add_argument("--store", required=True, help="folder for the suite's demos and references (keep it out of any repository)")
-    ur.add_argument("--only", help="comma-separated scenario ids")
+    ur.add_argument("--only", help="comma-separated scenario ids or group names")
     ub = usub.add_parser("bake", help="capture an install's pictures as a named reference for one profile")
     ub.add_argument("file")
     ub.add_argument("--game", required=True)
     ub.add_argument("--store", required=True)
     ub.add_argument("--ref", required=True, help="reference name, e.g. retail or patch (profiles name it in `against`)")
     ub.add_argument("--profile", required=True)
-    ub.add_argument("--only", help="comma-separated scenario ids")
+    ub.add_argument("--only", help="comma-separated scenario ids or group names")
     ub.add_argument("--runs", type=int, default=2, help="sessions per scenario; each gives two pictures per frame (default 2)")
     ub.add_argument("--force", action="store_true", help="bake again over existing pictures")
     ub.add_argument("--capture", choices=session.MODES, default="gl")
+    ub.add_argument("--recorder", help="a recording gamex86.dll: also record the reference's game state (each scenario "
+                                       "played live twice; kept only when both plays are identical)")
+    ua = usub.add_parser("accept", help="approve a build's differences from a reference: its own pictures of those frames "
+                                        "become what later runs check (KNOWN while unchanged)")
+    ua.add_argument("file")
+    ua.add_argument("--game", required=True, help="the install whose pictures are approved")
+    ua.add_argument("--store", required=True)
+    ua.add_argument("--profile", required=True)
+    ua.add_argument("--only", required=True, help="comma-separated scenario ids or group names")
+    ua.add_argument("--reason", required=True, help="why these frames differ (shown in every report)")
+    ua.add_argument("--frames", help="comma-separated frame numbers to approve (default: the frames that differ)")
+    ua.add_argument("--capture", choices=session.MODES, default="gl")
     uu = usub.add_parser("run", help="capture a new build and compare it with the baked references")
     uu.add_argument("file")
     uu.add_argument("--game", required=True, help="the install to check")
     uu.add_argument("--store", required=True)
     uu.add_argument("--out", required=True, help="result folder (summary.html)")
     uu.add_argument("--profiles", help="comma-separated profiles (default: all)")
-    uu.add_argument("--only", help="comma-separated scenario ids")
+    uu.add_argument("--only", help="comma-separated scenario ids or group names")
     uu.add_argument("--runs", type=int, default=1, help="sessions per scenario (default 1: two pictures per frame)")
     uu.add_argument("--capture", choices=session.MODES, default="gl")
+    uu.add_argument("--quick", action="store_true", help="the suite's quick group, one game run per scenario: a check "
+                                                         "for after every change (the full run before publishing)")
     uu.add_argument("--jobs", type=int, help="comparison worker processes, run while the next scenario captures "
                                              "(default: CPU count less two)")
+    uu.add_argument("--recorder", help="a recording gamex86.dll: also play each scenario live and compare its game state "
+                                       "with the reference's (bake the reference with the same --recorder)")
 
     a = ap.parse_args(argv)
     if a.cmd == "suite":
@@ -156,11 +173,13 @@ def cmd_suite(a):
                                                                  for k, p in st["profiles"].items())))
             for row in suite.describe(st):
                 print(row)
+            for name, g in st["groups"].items():
+                print("group %s: %s" % (name, "; ".join("%s: %s" % (p, ", ".join(v)) for p, v in g.items())))
             todo = sorted(k for k, v in st["starts"].items() if not v["moves"])
             if todo:
                 print("starts without moves (the map's spawn point is used): " + ", ".join(todo))
             return 0
-        if a.suite_cmd in ("record", "bake", "run"):
+        if a.suite_cmd in ("record", "bake", "run", "accept"):
             return cmd_suite_game(a, st)
         text = suite.record_script(st, a.id)
     except suite.SuiteError as e:
@@ -181,15 +200,21 @@ def cmd_suite_game(a, st):
         if a.suite_cmd == "record":
             failed = suiterun.record(st, a.game, a.store, a.only)
         elif a.suite_cmd == "bake":
-            failed = suiterun.bake(st, a.game, a.store, a.ref, a.profile, a.only, a.runs, a.force, a.capture)
+            failed = suiterun.bake(st, a.game, a.store, a.ref, a.profile, a.only, a.runs, a.force, a.capture, a.recorder)
+        elif a.suite_cmd == "accept":
+            done = suiterun.accept(st, a.game, a.store, a.profile, a.only, a.reason,
+                                   a.frames.split(",") if a.frames else None, a.capture)
+            print("approved: " + ("; ".join("%s %s" % (k, ",".join(map(str, v))) for k, v in done.items()) or "nothing"))
+            return 0
         else:
-            summary = suiterun.run(st, a.game, a.store, a.out, a.profiles, a.only, a.runs, a.capture, a.jobs)
+            summary = suiterun.run(st, a.game, a.store, a.out, a.profiles, a.only, a.runs, a.capture, a.jobs, a.quick,
+                                   a.recorder)
             for line in suiterun.headline(summary):
                 print(line)
             print("report: " + os.path.join(os.path.abspath(a.out), "summary.html"))
             bad = [r for p in summary["profiles"].values() for r in p["scenarios"].values()
                    if r.get("error") or r.get("verdict") in ("DIFFERENT", "MISSING")]
-            return 1 if bad else 0
+            return 1 if bad or suiterun.gamestate_bad(summary) else 0
     except procs.BusyError as e:
         print("error: %s" % e, file=sys.stderr)
         return 2

@@ -1,0 +1,73 @@
+# kp-bench game state suite: does a new build run the game the same as the original?
+#
+# Scenes without pictures: each is played live with the recording game DLL (`suite bake` / `suite run --recorder`) and
+# its game state compared frame by frame with the reference's.
+# Where the standard suite keeps the game quiet (notarget, give all, short scenes), these make it work: NPCs that fight,
+# the player taking damage, movement and collision, pickups, saving and loading, long routes.
+#
+#   python kpbench.py suite bake suites\gamestate.yaml --game RETAIL --store DIR --ref retail --profile retail --recorder DLL
+#   python kpbench.py suite run  suites\gamestate.yaml --game NEW --store DIR --out DIR --recorder DLL
+#
+# Drafted without running the game (2026-12-08). Start points come from the standard suite's survey; NPC class names,
+# the drop and gamemap commands and the water in pv_h are to be checked on the first bake (a scene that does nothing
+# useful still repeats, so it passes: read its log once).
+#
+# Steps, as in the standard suite, plus:
+#   look D in S     look D degrees down (negative: up) over S seconds
+#   setup: [...]    a scene's own setup, run before the recording; [] = none. The suite's weapon_setup is empty here
+#   +forward / -forward and other console commands hold a key across steps (run while jumping, crouch-walk)
+suite: gamestate
+version: 1
+
+profiles:
+  retail:                    # names the reference (no pictures are taken)
+    resolution: 1600x1200
+    against: retail
+
+starts:
+  sy1_wall:      {map: sy1, moves: [turn 90 in 1, hold 0.5]}                  # a flat brick wall ahead
+  sy1_wall_near: {map: sy1, moves: [turn 90 in 1, forward 2, hold 0.5]}       # up against the same wall
+  sy1_corridor:  {map: sy1, moves: [turn 180 in 2, hold 0.5]}                # down the long corridor
+  sy1_spawn:     {map: sy1, moves: []}
+  steel1_fire:   {map: steel1, moves: [turn 90 in 1, hold 0.5]}              # burning barrel in a brick corner
+  steel1_spawn:  {map: steel1, moves: []}
+  bar_sr_spawn:  {map: bar_sr, moves: []}
+  pv_h_spawn:    {map: pv_h, moves: []}
+  rc1_spawn:     {map: rc1, moves: []}
+  sr1_spawn:     {map: sr1, moves: [tap attack, hold 1, tap attack, hold 1, tap attack, hold 1, tap attack, hold 1, tap attack, hold 1, tap attack, hold 1, tap attack, hold 1, tap attack, hold 3]}   # skip the intro cutscene
+
+weapon_setup: []
+
+scenarios:
+  # Combat: NPCs that fight back (no notarget), damage both ways, death
+  - {id: c_punk_fights_back, start: sy1_wall, setup: [give all], do: [spawn cast_punk, use Tommygun, hold 2, +attack, hold 1.5, -attack, hold 8]}
+  - {id: c_player_hurt,      start: sy1_wall, setup: [], do: [spawn cast_punk, hold 15]}
+  - {id: c_melee,            start: sy1_wall_near, setup: [give all], do: [spawn cast_punk, use Crowbar, hold 1, +attack, hold 4, -attack, hold 4]}
+  - {id: c_grenade_splash,   start: steel1_fire, setup: [give all], do: [spawn cast_punk, use Grenade Launcher, hold 2, look -15 in 0.5, tap attack, hold 2, tap attack, hold 6]}
+
+  # Movement and collision: jumps, crouch-walking, a fall with damage, sliding along walls, water
+  - {id: m_jumps,      start: sy1_corridor, setup: [], do: [up 0.3, hold 1, +forward, hold 0.5, up 0.3, hold 1, up 0.3, hold 1, -forward, down 1, +forward, down 1.5, -forward, hold 0.5, left 1, right 1, back 1, hold 1]}
+  - {id: m_fall,       start: sy1_spawn, setup: [], do: [noclip, up 1.5, noclip, hold 4, forward 1, hold 1]}
+  - {id: m_wall_slide, start: sy1_wall, setup: [], do: [turn 45 in 0.5, +forward, hold 3, -forward, turn -90 in 0.5, +forward, hold 3, -forward, back 1, hold 1]}
+  - {id: m_water,      start: pv_h_spawn, setup: [], do: [+forward, hold 6, -forward, down 3, up 3, turn 180 in 1, +forward, hold 4, -forward, hold 1]}
+
+  # The world: picking things up, using doors and buttons on the way
+  - {id: w_pickups,    start: sy1_wall, setup: [give all], do: [drop Shotgun, hold 1.5, back 0.5, forward 1, hold 1, drop Tommygun, hold 1.5, back 0.5, forward 1, hold 1, drop Pistol, hold 1.5, back 0.5, forward 1, hold 2]}
+
+  # Saving and loading: the game state after the load is checked (save files themselves hold memory addresses that
+  # differ between two plays, so they are not compared). No level change: after one, the original engine lets the player
+  # into the new level a server frame earlier or later from play to play (seen 2026-12-09 on retail, `gamemap sy1` from
+  # steel1: frame 70 in one play, 71 in the other), so such a scene cannot repeat.
+  - {id: s_save_load,  start: sy1_spawn, setup: [], do: [hold 2, save kpbgs, hold 1, forward 2, hold 1, load kpbgs, hold 4, forward 2, hold 1]}
+
+  # NPCs left to themselves (idle, wandering, reacting to the player standing there)
+  - {id: n_rc1_idle,   start: rc1_spawn, setup: [], do: [hold 30]}
+
+  # Long routes: small differences add up. A fixed pattern of runs, turns, jumps and use presses (it does not need to
+  # reach anywhere in particular: running into walls and NPCs is part of the test)
+  - {id: r_bar_sr,     start: bar_sr_spawn, setup: [], do: [+forward, hold 4, -forward, tap use, turn 90 in 1, +forward, hold 3, up 0.3, hold 1, -forward, tap use, turn -45 in 0.5, +forward, hold 5, -forward, tap use, turn 135 in 1.5, +forward, hold 3, -forward, look 20 in 0.5, tap use, look -20 in 0.5, turn -90 in 1, +forward, hold 6, up 0.3, hold 1, -forward, tap use, turn 180 in 2, +forward, hold 8, -forward, tap use, turn 45 in 0.5, +forward, hold 4, -forward, hold 2]}
+  - {id: r_sr1,        start: sr1_spawn, setup: [], do: [+forward, hold 5, -forward, turn 90 in 1, +forward, hold 4, -forward, tap use, turn -90 in 1, +forward, hold 6, up 0.3, hold 1, -forward, tap use, turn 60 in 1, +forward, hold 5, -forward, down 1, tap use, turn -150 in 2, +forward, hold 8, -forward, tap use, turn 90 in 1, +forward, hold 6, up 0.3, hold 2, -forward, tap use, turn 180 in 2, +forward, hold 10, -forward, tap use, turn -45 in 1, +forward, hold 6, -forward, hold 3]}
+
+groups:
+  quick:
+    retail: [c_punk_fights_back, m_fall, s_save_load]

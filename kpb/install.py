@@ -3,6 +3,8 @@
 What a session does to an install:
   * adds files (the capture DLLs) and records them in a restore manifest;
   * in `ref` capture mode, replaces ref_gl.dll for the duration of a run;
+  * `suite bake` / `run --recorder` put a recording game DLL in place of main/gamex86.dll (the original is backed up and also copied
+    beside it as gamex86_real.dll, which the recording DLL loads);
   * backs up the files the game itself rewrites (config.cfg, autoexec.cfg, qconsole.log and the save folder) and puts
     them back after every run.
 Nothing else is moved, renamed or edited: patches (wsock32.dll), OpenGL wrappers (opengl32.dll) and every other file stay
@@ -194,6 +196,20 @@ class Install:
         self.created.append(name)                 # recorded first: an interruption cannot leave an unknown file behind
         self._manifest(created=self.created)
         shutil.copy2(src, dst)
+
+    def replace_file(self, rel, src):
+        """Puts src in place of the install's own file rel for the session. The original is backed up and listed in the
+        manifest first, so end() (or `restore` after an interruption) puts it back."""
+        dst = _p(self.root, rel)
+        if not os.path.isfile(dst):
+            raise InstallError("%s is not in the install" % dst)
+        saved = os.path.join(self.state, "files", rel.replace("/", "__"))
+        if not os.path.exists(saved):
+            shutil.copy2(dst, saved)
+        if rel not in self.man["backed_up"]:
+            self.man["backed_up"].append(rel)
+            self._manifest()
+        shutil.copyfile(src, dst)
 
     def set_renderer(self, src):
         """Installs src as ref_gl.dll (None puts the install's own back)."""

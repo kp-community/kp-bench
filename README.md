@@ -105,7 +105,7 @@ set gl_mode 4
 
 Anything else comes from each install's own configuration, so check **Effective settings** in the report: it lists the settings
 that differ between A and B, and flags the ones you asked for that a side does not know or did not take. It shows what the game
-reports; the graphics driver can still override it. An install's `autoexec.cfg` wins over your settings.
+reports; the graphics driver can still override it. Your settings win over the install's own `config.cfg` and `autoexec.cfg`: only start-up settings (`vid_*`, `gl_mode`, `gl_driver`, `gl_multisample`, `gl_swapinterval`) go on the game's command line; the others are set from a small config just before the demo loads, which also keeps the command line under the engine's limit.
 
 ## Suites: is a new build faithful to the original?
 
@@ -122,13 +122,53 @@ python kpbench.py suite bake   suites\standard.yaml --game C:\Games\KingpinRetai
 python kpbench.py suite run    suites\standard.yaml --game C:\Games\KingpinNew --store C:\kpb-store --out C:\kpb-results\today
 ```
 
-`record` and `bake` are done once; `run` is the everyday check. The store holds the demos and the reference pictures, each
+`record` and `bake` are done once. `run --quick` is the check after every change: the suite's `quick` group (a few scenes per profile that cover the most code, about 30 seconds), with one game run per scene, because the reference's own repeat runs already give the noise floor. The whole `run` is for before a release. The store holds the demos and the reference pictures, each
 pinned by its SHA-256, so a reference cannot silently be compared with a different demo. `run` writes `summary.html` with every
 scene's verdict per frame (the same verdicts as above) and the difference pictures. It captures the scenes back to back and
 compares the pictures in the background meanwhile, in worker processes (`--jobs N`, default: the number of processors less
 two). The new build is captured with the settings in the suite's `classic_look` (extras off), so any difference from a
 reference is something to look at; settings an install does not know are ignored. `suite check FILE` lists a suite's scenes;
 `--only id,id` limits any of these commands to some scenes, and `run --profiles name` to some profiles.
+
+**Approved differences.** When a build differs from a reference on purpose, `suite accept SUITE.yaml --game DIR --store DIR
+--profile P --only ids --reason "why"` captures the build, keeps its own pictures of the frames that differ (or of `--frames
+N,N`) and records the reason. Later runs compare those frames with the approved pictures instead of the reference: KNOWN while
+nothing changed (the report shows the reason and links the approved difference), DIFFERENT when the picture changed again.
+Frames that match the reference stay checked against it. Accepting a scenario again without `--frames` replaces its approval.
+
+**Game state.** Pictures show what the client draws; they cannot show whether the game itself ran the same, because a demo
+plays back without the game running. Give `bake` and `run` a recording game DLL with `--recorder DLL` and each scripted scene
+is also played live (a real game on a listen server, the same scripts `record` uses) with the recorder in place of the
+install's own game DLL:
+
+```
+python kpbench.py suite bake suites\standard.yaml --game C:\Games\KingpinRetail --store C:\kpb-store --ref retail --profile retail --recorder C:\kpv\gamex86.dll
+python kpbench.py suite run  suites\standard.yaml --game C:\Games\KingpinNew --store C:\kpb-store --out C:\kpb-results\today --recorder C:\kpv\gamex86.dll
+```
+
+`bake` plays each scene twice and keeps its log as the reference only when both plays are identical: a scene that does not
+repeat exactly on one build cannot be compared between two. It is done once per reference (resolution and look settings do
+not touch the game) and kept under `refs/<ref>/gamestate/`; baking another profile of the same reference reuses it. `run`
+plays each scene once on the new build after the pictures are captured, while they are compared, and adds a game state verdict
+per scene: SAME, TINY (only raw float bits or collision traces differ, never the game state or its events: the original
+game's x87 maths against a modern compiler's), DIFFERENT (with the first frame, entity and field that differ) or MISSING. A
+reference recorded with another recorder is not compared: bake it again with the new one. Scenes that play a fixed demo have
+no script and get no game state verdict.
+
+kp-bench does not provide the recording DLL. It copies the install's `main\gamex86.dll` beside it as `gamex86_real.dll` (the
+recorder loads that), puts the recorder in its place, tells it where to write through the `KPV_OUT` environment variable, and
+puts the install back afterwards. Two logs can also be compared by hand: `python -m kpb.gamestate REF.log NEW.log`.
+
+`suites\gamestate.yaml` is a suite of game state scenes only: a scene without `shots` takes no pictures and needs no
+recorded demo. Where the standard suite keeps the game quiet (`notarget`, `give all`, short scenes), these make it work:
+NPCs that fight back, the player taking damage, jumps, falls and sliding along walls, pickups, saving and loading, and
+long routes. A scene's own `setup: [...]` replaces the suite's `weapon_setup` (`[]` for none), and `look D in S` looks D
+degrees down (negative: up).
+
+Two things cannot be compared this way, because the original game does not repeat them exactly. Save files hold memory
+addresses that differ between two plays of the same build (saving is checked by loading instead: the game state after a
+load is in the log). And after a level change the player enters the new level a server frame earlier or later from one
+play to the next, so a scene that changes level cannot repeat.
 
 The store contains pictures and demos of the game: keep it to yourself and out of any repository.
 

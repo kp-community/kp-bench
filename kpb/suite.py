@@ -9,7 +9,8 @@ from . import yamlmini
 # 200 waits per second. Measured on the retail 1.21 engine (2026-12-06): 1000 waits at 10 deg/s turned 49-50 degrees,
 # the same in three runs; the mouse must be off (in_mouse 0) or it turns the view too.
 RECORD_SET = [("fixedtime", "10"), ("cl_maxfps", "100"), ("in_mouse", "0"), ("vid_fullscreen", "0"),
-              ("developer", "1"), ("logfile", "2")]   # the game's give command works only with developer 1
+              ("developer", "1"), ("logfile", "2"),
+              ("fov", "90")]   # the game's give command works only with developer 1; fov: the original's (a newer engine's default can differ, and the game keeps it)
 WAITS_PER_SECOND = 200
 TAP = 0.05                 # seconds a tapped button is held
 LOAD_SETTLE = 5            # seconds after +map before anything else (the client connects over several frames)
@@ -35,7 +36,8 @@ def _num(s, what):
 
 
 def parse_step(step, where):
-    """One step -> ("hold", s) | ("turn", degrees, s) | ("move", key, s) | ("tap", button) | ("cmd", text)."""
+    """One step -> ("hold", s) | ("turn", degrees, s) | ("look", degrees, s) | ("move", key, s) | ("tap", button) |
+    ("cmd", text)."""
     if not isinstance(step, str) or not step.strip():
         raise SuiteError("%s: a step must be text, got %r" % (where, step))
     w = step.split()
@@ -43,17 +45,17 @@ def parse_step(step, where):
         if len(w) != 2:
             raise SuiteError("%s: 'hold S' takes one number" % where)
         return ("hold", _num(w[1], where))
-    if w[0] == "turn":
+    if w[0] in ("turn", "look"):
         if len(w) != 4 or w[2] != "in":
-            raise SuiteError("%s: write 'turn D in S'" % where)
+            raise SuiteError("%s: write '%s D in S'" % (where, w[0]))
         try:
             d = float(w[1])
         except ValueError:
             raise SuiteError("%s: %r is not a number" % (where, w[1]))
         s = _num(w[3], where)
         if s == 0:
-            raise SuiteError("%s: a turn needs a time above 0" % where)
-        return ("turn", d, s)
+            raise SuiteError("%s: a %s needs a time above 0" % (where, w[0]))
+        return (w[0], d, s)
     if w[0] == "tap":
         if len(w) != 2 or not re.match(r"^[a-z]+$", w[1]):
             raise SuiteError("%s: write 'tap BUTTON', e.g. 'tap attack'" % where)
@@ -93,7 +95,7 @@ def steps_length(steps):
     for st in steps:
         if st[0] == "hold":
             t += st[1]
-        elif st[0] in ("turn", "move"):
+        elif st[0] in ("turn", "look", "move"):
             t += st[-1]
         elif st[0] == "tap":
             t += TAP
@@ -114,11 +116,11 @@ def check(doc, path="suite"):
     for k in ("suite", "version", "profiles", "scenarios"):
         if k not in doc:
             raise SuiteError("%s: missing %r" % (path, k))
-    unknown = set(doc) - {"suite", "version", "classic_look", "profiles", "starts", "weapon_setup", "scenarios"}
+    unknown = set(doc) - {"suite", "version", "classic_look", "profiles", "starts", "weapon_setup", "scenarios", "groups"}
     if unknown:
         raise SuiteError("%s: unknown keys %s" % (path, sorted(unknown)))
     out = {"suite": str(doc["suite"]), "version": doc["version"], "classic_look": {}, "profiles": {}, "starts": {},
-           "setup": [], "scenarios": []}
+           "setup": [], "scenarios": [], "groups": {}}
     for k, v in (doc.get("classic_look") or {}).items():
         out["classic_look"][str(k)] = str(v)
     for name, p in doc["profiles"].items():
@@ -162,18 +164,35 @@ def check(doc, path="suite"):
             out["scenarios"].append({"id": sid, "demo": str(sc["demo"]), "generated": False,
                                      "shots": shot_times(sc.get("shots"), where)})
             continue
-        if set(sc) - {"id", "start", "do", "shots"} or "start" not in sc or "do" not in sc:
-            raise SuiteError("%s: needs start, do and shots (only)" % where)
+        if set(sc) - {"id", "start", "setup", "do", "shots"} or "start" not in sc or "do" not in sc:
+            raise SuiteError("%s: needs start and do (and optionally setup, shots)" % where)
         if sc["start"] not in out["starts"]:
             raise SuiteError("%s: unknown start %r" % (where, sc["start"]))
         steps = [parse_step(x, where) for x in sc["do"]]
-        shots = shot_times(sc.get("shots"), where)
+        # no shots: a game state scene (played live with --recorder; no pictures, no recorded demo needed)
+        shots = shot_times(sc["shots"], where) if sc.get("shots") is not None else None
         length = steps_length(steps)
         if isinstance(shots, list) and shots[-1] > length:
             raise SuiteError("%s: shot at %g s is after the end of the demo (%g s)" % (where, shots[-1], length))
+        setup = None
+        if "setup" in sc:                                  # replaces the suite's weapon_setup for this scene
+            if not isinstance(sc["setup"], list):
+                raise SuiteError("%s: setup must be a list of steps ([] for none)" % where)
+            setup = [parse_step(x, where) for x in sc["setup"]]
         out["scenarios"].append({"id": sid, "demo": "kpb_%s.dm2" % sid, "generated": True, "start": str(sc["start"]),
                                  "map": out["starts"][sc["start"]]["map"], "steps": steps, "shots": shots,
-                                 "length": length})
+                                 "length": length, "setup": setup})
+    for name, g in (doc.get("groups") or {}).items():
+        where = "group %s" % name
+        if not re.match(r"^[a-z0-9_]+$", str(name)) or str(name) in seen:
+            raise SuiteError("%s: a name of a-z, 0-9 and _ that is not also a scenario id" % where)
+        if not isinstance(g, dict) or not g or not all(isinstance(v, list) and v for v in g.values()):
+            raise SuiteError("%s: needs a list of scenario ids per profile" % where)
+        bad = [str(p) for p in g if str(p) not in out["profiles"]]
+        bad += [str(x) for v in g.values() for x in v if str(x) not in seen]
+        if bad:
+            raise SuiteError("%s: unknown %s" % (where, ", ".join(bad)))
+        out["groups"][str(name)] = {str(p): [str(x) for x in v] for p, v in g.items()}
     return out
 
 
@@ -195,6 +214,10 @@ def _emit(step):
         d, s = step[1], step[2]
         key = "right" if d >= 0 else "left"
         return ["set cl_yawspeed %g" % (abs(d) / s), "+" + key] + _waits(s) + ["-" + key, "set cl_yawspeed 140"]
+    if kind == "look":
+        d, s = step[1], step[2]
+        key = "lookdown" if d >= 0 else "lookup"
+        return ["set cl_pitchspeed %g" % (abs(d) / s), "+" + key] + _waits(s) + ["-" + key, "set cl_pitchspeed 150"]
     if kind == "tap":
         return ["+" + step[1]] + _waits(TAP) + ["-" + step[1]]
     if kind == "move":
@@ -237,7 +260,7 @@ def record_script(suite, sid):
     body = _waits(LOAD_SETTLE)
     for st in suite["starts"][sc["start"]]["moves"]:
         body += _emit(st)
-    for st in suite["setup"]:
+    for st in (sc["setup"] if sc.get("setup") is not None else suite["setup"]):
         body += _emit(st)
     body += _waits(PRE_RECORD)
     body.append("record %s" % sc["demo"][:-4])
@@ -261,7 +284,7 @@ def describe(suite):
     rows = []
     for sc in suite["scenarios"]:
         sh = sc["shots"]
-        n = len(sh) if isinstance(sh, list) else "every %gs" % sh["every"]
+        n = len(sh) if isinstance(sh, list) else ("every %gs" % sh["every"]) if sh else "none (game state only)"
         where = "%s @ %s, %.1f s" % (sc["map"], sc["start"], sc["length"]) if sc["generated"] else "fixed demo"
         rows.append("%-22s %-20s %-32s shots: %s" % (sc["id"], sc["demo"], where, n))
     return rows

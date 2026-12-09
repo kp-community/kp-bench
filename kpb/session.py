@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 import sys
 import time
 
@@ -42,10 +43,22 @@ RUN_CFG = "kpbench_run.cfg"      # the run's fixed console commands, placed in m
 BASE_CFG = "kpbench_base.cfg"    # the same without the swap interval toggles, for the baseline runs (the install's own settings)
 
 
-def run_cfg_text(swap):
+STARTUP = ("gl_mode", "gl_driver", "gl_multisample", "gl_swapinterval", "r_mode",   # and vid_*: needed when the window opens
+           "logfile", "developer", "con_loglevel", "log_level", "log_file")           # logging: start-up lines are logged before any config runs
+
+
+def is_startup(name):
+    """Settings the game must have on its command line (the video mode and window); the others are set in the run's
+    config, just before the demo loads, which keeps the command line short and wins over the install's own configs."""
+    return name.lower().startswith("vid_") or name.lower() in STARTUP
+
+
+def run_cfg_text(swap, sets=()):
     """swap: the gl_swapinterval value asked for, or None. It is changed twice after start-up, or the renderer may not
-    apply it; the cvarlist between the markers records the effective settings."""
-    lines = ["set timedemo 1"]                       # here, not on the command line: it only has to be set before +map
+    apply it; the cvarlist between the markers records the effective settings. sets: (name, value) of the settings that
+    are not start-up settings."""
+    lines = ['set %s "%s"' % (n, v) for n, v in sets]
+    lines += ["set timedemo 1"]                      # here, not on the command line: it only has to be set before +map
     if swap is not None:
         lines += ["gl_swapinterval %s" % ("1" if swap == "0" else "0"), "gl_swapinterval %s" % swap]
     lines += ["echo " + cvars.BEGIN, "cvarlist", "echo " + cvars.END]
@@ -65,10 +78,13 @@ def log(msg):
     print(msg, flush=True)
 
 
-def plan_runs(n, capturing, pictures_only=False):
+def plan_runs(n, capturing, pictures_only=False, one_side=False):
     """Warm-up runs (not counted: the first runs are slow), then A, B, B, A, A, B... so that neither side always goes first.
     The timing runs first, then the picture runs, which are held at a fixed frame rate. pictures_only (the suite's
-    bake and run): the picture runs alone, no warm-up and no timing."""
+    bake and run): the picture runs alone, no warm-up and no timing. one_side (the suite's quick check, where the
+    reference already gives the noise floor): side A's picture runs only."""
+    if pictures_only and one_side:
+        return [("A", i, "capture") for i in range(1, n + 1)]
     if pictures_only:
         return [(side, i, "capture") for i in range(1, n + 1) for side in ("AB" if i % 2 else "BA")]
     runs = [(side, i, "warmup") for i in (1, 2) for side in "AB"]
@@ -122,7 +138,12 @@ def run_session(a):
         settings.append(("gl_swapinterval", "0"))     # vertical sync off, or every setup measures the monitor
     extra = []
     for name, value in settings:
-        extra += ["+set", name, value]
+        if is_startup(name):
+            extra += ["+set", name, value]
+    cfg_sets = [(n, v) for n, v in settings if not is_startup(n)]
+    for n, v in cfg_sets:
+        if '"' in v or ";" in v or "\n" in v:
+            raise SystemExit("setting %s: a value with quotes, ';' or a line break cannot be passed" % n)
 
     meta = {"tool": "kp-bench", "version": __version__, "demo": demo, "runs_per_side": a.runs, "frames": frames,
             "every": a.every, "config_file": os.path.basename(a.config) if a.config else None,
@@ -155,7 +176,7 @@ def run_session(a):
                 meta["sides"][k] = {"path": os.path.basename(s["path"]), "mode": s["mode"] if capturing else "none",
                                     "hashes": inst.hashes()}
                 swap = [v for n, v in settings if n == "gl_swapinterval"]
-                for name, text in ((RUN_CFG, run_cfg_text(swap[-1] if swap else None)), (BASE_CFG, run_cfg_text(None))):
+                for name, text in ((RUN_CFG, run_cfg_text(swap[-1] if swap else None, cfg_sets)), (BASE_CFG, run_cfg_text(None))):
                     if "main/" + name not in inst.created:
                         tmp = os.path.join(out, name)
                         with open(tmp, "w", encoding="ascii", newline="") as f:
@@ -175,7 +196,7 @@ def run_session(a):
                         meta["baseline"][k] = rec.pop("cvars", {})
                     log("%s baseline run (the install's own settings): %s" % (k, "ok" if rec["ok"] else "FAILED: " + rec["error"]))
                 save_meta(out, meta)
-            plan = plan_runs(a.runs, capturing, pictures_only)
+            plan = plan_runs(a.runs, capturing, pictures_only, bool(getattr(a, "one_side", False)))
             for num, (side, idx, kind) in enumerate(plan, 1):
                 rec = one_run(sides[side], side, idx, kind, demo, extra, frames, a, out, wrappers)
                 meta["runs"].append(rec)
@@ -208,6 +229,37 @@ def run_session(a):
     if not os.listdir(out):
         os.rmdir(out)
     return 0 if any(r["ok"] and r["kind"] in ("capture", "clean") for r in meta["runs"]) else 1
+
+
+def save_console_log(out, label, idx, kind, text):
+    """Keeps the run's console log as logs/<side>_<n>_<kind>.log, without the cvarlist block (that holds private
+    settings such as passwords; meta.json keeps the filtered settings)."""
+    if not text:
+        return
+    lines, skip = [], False
+    for line in text.splitlines():
+        if cvars.BEGIN in line:
+            skip = True
+        if not skip:
+            lines.append(line)
+        if cvars.END in line:
+            skip = False
+            lines.append("(cvarlist removed: see meta.json)")
+    os.makedirs(os.path.join(out, "logs"), exist_ok=True)
+    with open(os.path.join(out, "logs", "%s_%d_%s.log" % (label, idx, kind)), "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def save_other_logs(root, out, label, idx, kind, started):
+    """Copies the other .log files the game wrote in main/ during the run (an engine's own log file, set with its
+    settings) as logs/<side>_<n>_<kind>.<name>; the install's restore removes the originals afterwards."""
+    main = os.path.join(root, "main")
+    for name in sorted(os.listdir(main)):
+        p = os.path.join(main, name)
+        if (name.lower().endswith(".log") and name.lower() != "qconsole.log" and os.path.isfile(p)
+                and os.path.getmtime(p) >= started):
+            os.makedirs(os.path.join(out, "logs"), exist_ok=True)
+            shutil.copyfile(p, os.path.join(out, "logs", "%s_%d_%s.%s" % (label, idx, kind, name)))
 
 
 def save_meta(out, meta):
@@ -258,9 +310,10 @@ def one_run(side, label, idx, kind, demo, extra, frames, a, out, wrappers):
         grabber = WindowGrabber(shotdir, set(frames), a.window_interval)
     if mode != "ref":
         inst.set_renderer(None)
-    args += ["+exec", RUN_CFG if extra else BASE_CFG, "+map", demo]   # swap interval toggles and the cvarlist markers
+    args += ["+exec", BASE_CFG if kind == "baseline" else RUN_CFG, "+map", demo]   # settings, swap toggles, cvarlist markers
     check_argv(args)
     log_path = os.path.join(inst.root, "main", "qconsole.log")
+    started = time.time() - 2           # files the game writes from now on (2 s for coarse file times)
     try:
         result, err, text = procs.play_demo(inst.root, args, env, a.timeout, log_path,
                                             grabber.start if grabber else None)
@@ -269,6 +322,8 @@ def one_run(side, label, idx, kind, demo, extra, frames, a, out, wrappers):
             grabber.stop()
         inst.set_renderer(None)
     cv = cvars.without_private(cvars.parse_cvarlist(text))
+    save_console_log(out, label, idx, kind, text)
+    save_other_logs(inst.root, out, label, idx, kind, started)
     shots = len([n for n in os.listdir(shotdir) if n.endswith(".tga")]) if shotdir else 0
     rec = {"side": label, "index": idx, "kind": kind, "mode": mode, "ok": bool(result), "error": err,
            "shots": shots, "shot_dir": os.path.relpath(shotdir, out) if shotdir else None,
