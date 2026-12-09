@@ -1,9 +1,9 @@
 # kp-bench game state suite: does a new build run the game the same as the original?
 #
 # Scenes without pictures: each is played live with the recording game DLL (`suite bake` / `suite run --recorder`) and
-# its game state compared frame by frame with the reference's; save files a scene writes are compared byte for byte.
+# its game state compared frame by frame with the reference's.
 # Where the standard suite keeps the game quiet (notarget, give all, short scenes), these make it work: NPCs that fight,
-# the player taking damage, movement and collision, pickups, saving and loading, a level change, long routes.
+# the player taking damage, movement and collision, pickups, saving and loading, long routes.
 #
 #   python kpbench.py suite bake suites\gamestate.yaml --game RETAIL --store DIR --ref retail --profile retail --recorder DLL
 #   python kpbench.py suite run  suites\gamestate.yaml --game NEW --store DIR --out DIR --recorder DLL
@@ -54,9 +54,11 @@ scenarios:
   # The world: picking things up, using doors and buttons on the way
   - {id: w_pickups,    start: sy1_wall, setup: [give all], do: [drop Shotgun, hold 1.5, back 0.5, forward 1, hold 1, drop Tommygun, hold 1.5, back 0.5, forward 1, hold 1, drop Pistol, hold 1.5, back 0.5, forward 1, hold 2]}
 
-  # Saving and loading, a level change with the inventory carried over
+  # Saving and loading: the game state after the load is checked (save files themselves hold memory addresses that
+  # differ between two plays, so they are not compared). No level change: after one, the original engine lets the player
+  # into the new level a server frame earlier or later from play to play (seen 2026-12-09 on retail, `gamemap sy1` from
+  # steel1: frame 70 in one play, 71 in the other), so such a scene cannot repeat.
   - {id: s_save_load,  start: sy1_spawn, setup: [], do: [hold 2, save kpbgs, hold 1, forward 2, hold 1, load kpbgs, hold 4, forward 2, hold 1]}
-  - {id: s_level_change, start: steel1_spawn, setup: [give all], do: [hold 2, gamemap sy1, hold 6, use Tommygun, hold 1, +attack, hold 1, -attack, hold 2]}
 
   # NPCs left to themselves (idle, wandering, reacting to the player standing there)
   - {id: n_rc1_idle,   start: rc1_spawn, setup: [], do: [hold 30]}

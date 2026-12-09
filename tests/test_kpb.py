@@ -803,35 +803,20 @@ class SuiteRun(unittest.TestCase):
         summary = sr.run(self.st, self.game, self.store, os.path.join(self.tmp.name, "o"), only="a", recorder=rec)
         self.assertEqual(summary["gamestate"]["scenarios"]["a"]["verdict"], "MISSING")
 
-    def test_saves_are_kept_and_compared(self):
+    def test_saves_a_play_writes_do_not_stay(self):
         sr = self.run_mod
         save = os.path.join(self.game, "main", "save")
-        title = [b"10:01 01/01 sy1".ljust(32, b"\0")]
-        body = {"a": b"game state"}
 
         def writes_a_save(sid):
-            os.makedirs(os.path.join(save, "kpbgs"), exist_ok=True)
-            with open(os.path.join(save, "kpbgs", "server.ssv"), "wb") as f:
-                f.write(title[0] + b"sy1 map")
-            with open(os.path.join(save, "kpbgs", "game.ssv"), "wb") as f:
-                f.write(body["a"])
+            os.makedirs(os.path.join(save, "save0"), exist_ok=True)
+            with open(os.path.join(save, "save0", "game.ssv"), "wb") as f:
+                f.write(b"an autosave")
             return gs_log(3)
 
         rec, plays = self.recorder_setup([writes_a_save])
         self.assertEqual(sr.bake(self.st, self.game, self.store, "retail", "small", only="a", recorder=rec), [])
-        gdir = sr.gamestate_ref_dir(self.store, self.st, "retail")
-        self.assertTrue(os.path.isfile(os.path.join(gdir, "a.save", "kpbgs", "game.ssv")))
-        self.assertFalse(os.path.exists(os.path.join(gdir, "repeat", "a.save")))
+        self.assertEqual(len(plays), 2)
         self.assertFalse(os.path.exists(save), "the install's saves are put back (it had none)")
-        title[0] = b"10:02 01/01 sy1".ljust(32, b"\0")             # another time in the title only: still the same
-        out = os.path.join(self.tmp.name, "o1")
-        summary = sr.run(self.st, self.game, self.store, out, only="a", recorder=rec)
-        self.assertEqual(summary["gamestate"]["scenarios"]["a"]["verdict"], "SAME")
-        body["a"] = b"game stat3"                                   # the game's own save file differs
-        summary = sr.run(self.st, self.game, self.store, os.path.join(self.tmp.name, "o2"), only="a", recorder=rec)
-        row = summary["gamestate"]["scenarios"]["a"]
-        self.assertEqual(row["verdict"], "DIFFERENT")
-        self.assertIn("kpbgs/game.ssv differs at byte 9", row["refs"]["retail"]["saves"][0])
 
     def test_game_state_scenes_take_no_pictures(self):
         sr = self.run_mod

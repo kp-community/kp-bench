@@ -159,12 +159,16 @@ kp-bench does not provide the recording DLL. It copies the install's `main\gamex
 recorder loads that), puts the recorder in its place, tells it where to write through the `KPV_OUT` environment variable, and
 puts the install back afterwards. Two logs can also be compared by hand: `python -m kpb.gamestate REF.log NEW.log`.
 
-Save files a scene writes (`save NAME` in its steps) are kept beside its log and compared byte for byte too, except the
-save's title (the first 32 bytes of `server.ssv`, which hold the date and time). `suites\gamestate.yaml` is a suite of game
-state scenes only: a scene without `shots` takes no pictures and needs no recorded demo. Where the standard suite keeps the
-game quiet (`notarget`, `give all`, short scenes), these make it work: NPCs that fight back, the player taking damage,
-jumps, falls and sliding along walls, pickups, saving and loading, a level change and long routes. A scene's own `setup:
-[...]` replaces the suite's `weapon_setup` (`[]` for none), and `look D in S` looks D degrees down (negative: up).
+`suites\gamestate.yaml` is a suite of game state scenes only: a scene without `shots` takes no pictures and needs no
+recorded demo. Where the standard suite keeps the game quiet (`notarget`, `give all`, short scenes), these make it work:
+NPCs that fight back, the player taking damage, jumps, falls and sliding along walls, pickups, saving and loading, and
+long routes. A scene's own `setup: [...]` replaces the suite's `weapon_setup` (`[]` for none), and `look D in S` looks D
+degrees down (negative: up).
+
+Two things cannot be compared this way, because the original game does not repeat them exactly. Save files hold memory
+addresses that differ between two plays of the same build (saving is checked by loading instead: the game state after a
+load is in the log). And after a level change the player enters the new level a server frame earlier or later from one
+play to the next, so a scene that changes level cannot repeat.
 
 The store contains pictures and demos of the game: keep it to yourself and out of any repository.
 
